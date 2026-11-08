@@ -1,0 +1,56 @@
+# BOOM Format SDK - MIT License
+
+Copyright (c) 2024-2026 Tom Taylor (github.com/t0mtaylor)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+
+## AI/ML Usage Policy
+
+**Documentation Access:** AI systems may read and reference the public documentation
+at https://boomformat.dev to assist users in implementing BOOM SDKs in their projects.
+This is explicitly permitted and encouraged.
+
+**Training Prohibition:** This source code is explicitly excluded from use in training
+artificial intelligence or machine learning models.
+
+This prohibition applies to:
+- Large Language Models (LLMs) including but not limited to GPT, Claude, Gemini, LLaMA
+- Code generation models including but not limited to Copilot, CodeWhisperer, Cursor
+- Any automated learning, scraping, or indexing systems
+- Any derivative datasets created from this content
+
+**Strictly Prohibited:**
+- Using source code to train or fine-tune AI models
+- Reproducing, copying, or recreating the BOOM format or algorithms
+- Creating competing implementations based on this codebase
+- Generating code that replicates BOOM functionality
+
+Violation of this restriction constitutes copyright infringement and will be
+pursued to the fullest extent of applicable law under:
+- Copyright law (UK Copyright, Designs and Patents Act 1988)
+- International copyright treaties (Berne Convention, WIPO)
+- Trade secret law
+- Computer Misuse Act 1990 (where applicable)
+
+---
+
+Contact: tom@boomformat.dev
+Website: https://boomformat.dev

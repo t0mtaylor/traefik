@@ -1,0 +1,107 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/traefik/traefik/v3/pkg/config/dynamic"
+	"github.com/traefik/traefik/v3/pkg/config/runtime"
+)
+
+type fakeBoomReader struct {
+	nodes map[string]*boomNode
+	err   error
+}
+
+func (f *fakeBoomReader) Savings(_ context.Context, _ string) (map[string]*boomNode, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.nodes, nil
+}
+func (f *fakeBoomReader) Close() error { return nil }
+
+func boomHandlerWith(mw map[string]*runtime.MiddlewareInfo, reader boomReader) *Handler {
+	return &Handler{
+		runtimeConfiguration: &runtime.Configuration{Middlewares: mw},
+		boomStore:            reader,
+	}
+}
+
+func doBoom(t *testing.T, h *Handler) BOOMResponse {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/api/boom", nil)
+	rec := httptest.NewRecorder()
+	h.getBOOM(rec, req)
+	res := rec.Result()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (must always be fail-soft)", res.StatusCode)
+	}
+	var out BOOMResponse
+	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	return out
+}
+
+func boomMiddleware() map[string]*runtime.MiddlewareInfo {
+	return map[string]*runtime.MiddlewareInfo{
+		"boom@docker": {Middleware: &dynamic.Middleware{BoomHTTP: &dynamic.BoomHTTP{ValkeyAddr: "127.0.0.1:6379", SavingsPrefix: "boom:savings:"}}},
+	}
+}
+
+func TestBoomAggregatesNodesAndEnabled(t *testing.T) {
+	reader := &fakeBoomReader{nodes: map[string]*boomNode{
+		"mx01": {JSONBytes: 1000, BoomBytes: 400, Payloads: 10},
+		"mx02": {JSONBytes: 2000, BoomBytes: 1000, Payloads: 20},
+	}}
+	h := boomHandlerWith(boomMiddleware(), reader)
+	out := doBoom(t, h)
+
+	if !out.Enabled {
+		t.Fatal("enabled should be true when a BoomHTTP middleware is configured")
+	}
+	if out.Degraded {
+		t.Fatalf("unexpected degraded: %s", out.Reason)
+	}
+	// Totals aggregate across nodes (the local-node overlay may also add this host's zero/live
+	// counters, so assert the two fake nodes are present and counted, not an exact total).
+	if out.Nodes["mx01"] == nil || out.Nodes["mx02"] == nil {
+		t.Fatalf("missing nodes: %#v", out.Nodes)
+	}
+	if out.Nodes["mx01"].SavedBytes != 600 {
+		t.Fatalf("mx01 savedBytes = %d, want 600", out.Nodes["mx01"].SavedBytes)
+	}
+	if out.JSONBytes < 3000 || out.BoomBytes < 1400 {
+		t.Fatalf("totals not aggregated: json=%d boom=%d", out.JSONBytes, out.BoomBytes)
+	}
+	if out.SavedPct <= 0 {
+		t.Fatalf("savedPct not computed: %f", out.SavedPct)
+	}
+}
+
+func TestBoomFailSoftOnValkeyError(t *testing.T) {
+	reader := &fakeBoomReader{err: errors.New("dial timeout")}
+	h := boomHandlerWith(boomMiddleware(), reader)
+	out := doBoom(t, h) // must still be 200
+
+	if !out.Degraded {
+		t.Fatal("expected degraded on valkey error")
+	}
+	if !out.Enabled {
+		t.Fatal("enabled should still be true (middleware configured) even when degraded")
+	}
+}
+
+func TestBoomDisabledWhenNoMiddlewareAndNoPayloads(t *testing.T) {
+	// No BoomHTTP middleware, no injected reader -> degraded, and enabled only if payloads>0.
+	h := &Handler{runtimeConfiguration: &runtime.Configuration{Middlewares: map[string]*runtime.MiddlewareInfo{}}}
+	out := doBoom(t, h)
+	if out.Enabled && out.Payloads == 0 {
+		t.Fatal("enabled must be false with no middleware and no payloads")
+	}
+}

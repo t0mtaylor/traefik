@@ -1,0 +1,73 @@
+package quantum
+
+import "strings"
+
+// urlPattern maps a template token to the URL prefix it replaces.
+type urlPattern struct {
+	template string
+	prefix   string
+}
+
+// GitHub-specific URL deduplication patterns (applied in order during deduplication).
+var githubPatterns = []urlPattern{
+	{"\u00A7gh-api-user\u00A7", "https://api.github.com/users/"},
+	{"\u00A7gh-api-repo\u00A7", "https://api.github.com/repos/"},
+	{"\u00A7gh-api-org\u00A7", "https://api.github.com/orgs/"},
+	{"\u00A7gh-avatar\u00A7", "https://avatars.githubusercontent.com/"},
+	{"\u00A7gh-raw\u00A7", "https://raw.githubusercontent.com/"},
+	{"\u00A7gh-gist\u00A7", "https://gist.github.com/"},
+	{"\u00A7gh-api\u00A7", "https://api.github.com/"},
+	{"\u00A7gh-repo\u00A7", "https://github.com/"},
+	{"\u00A7gh-codeload\u00A7", "https://codeload.github.com/"},
+	{"\u00A7gh-pages\u00A7", ".github.io/"},
+	{"\u00A7gh-objects\u00A7", "https://github.githubassets.com/"},
+	{"\u00A7gh-cloud\u00A7", "https://cloud.githubusercontent.com/"},
+	{"\u00A7gh-uploads\u00A7", "https://uploads.github.com/"},
+	{"\u00A7gh-education\u00A7", "https://education.github.com/"},
+	{"\u00A7gh-docs\u00A7", "https://docs.github.com/"},
+	{"\u00A7gh-community\u00A7", "https://github.community/"},
+	{"\u00A7gh-marketplace\u00A7", "https://github.com/marketplace/"},
+}
+
+// Common URL deduplication patterns.
+var commonPatterns = []urlPattern{
+	{"\u00A7https\u00A7", "https://"},
+	{"\u00A7http\u00A7", "http://"},
+	{"\u00A7www\u00A7", "www."},
+	{"\u00A7mailto\u00A7", "mailto:"},
+}
+
+// URLDeduplicate replaces URL prefixes with short template tokens.
+func URLDeduplicate(text string) string {
+	result := text
+
+	for _, p := range githubPatterns {
+		result = strings.ReplaceAll(result, p.prefix, p.template)
+	}
+
+	for _, p := range commonPatterns {
+		result = strings.ReplaceAll(result, p.prefix, p.template)
+	}
+
+	return result
+}
+
+// URLRestore restores template tokens back to URL prefixes.
+// Patterns are restored in REVERSE order to ensure correct reconstruction.
+func URLRestore(text string) string {
+	result := text
+
+	// Restore common patterns in reverse order
+	for i := len(commonPatterns) - 1; i >= 0; i-- {
+		p := commonPatterns[i]
+		result = strings.ReplaceAll(result, p.template, p.prefix)
+	}
+
+	// Restore GitHub patterns in reverse order
+	for i := len(githubPatterns) - 1; i >= 0; i-- {
+		p := githubPatterns[i]
+		result = strings.ReplaceAll(result, p.template, p.prefix)
+	}
+
+	return result
+}

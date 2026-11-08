@@ -1,0 +1,236 @@
+import { Badge, Box, Card, Flex, Grid, H2, Text } from '@traefik-labs/faency'
+import { ReactNode, useMemo } from 'react'
+
+import useBoom, { BoomNode, BoomResponse } from 'hooks/use-boom'
+import PageTitle from 'layout/PageTitle'
+
+const fmt = (n?: number): string => (typeof n === 'number' ? n.toLocaleString() : '—')
+
+// Human-readable byte size.
+const bytes = (n?: number): string => {
+  if (typeof n !== 'number') return '—'
+  if (Math.abs(n) < 1024) return `${n} B`
+  const units = ['KB', 'MB', 'GB', 'TB', 'PB']
+  let v = n / 1024
+  let i = 0
+  while (Math.abs(v) >= 1024 && i < units.length - 1) {
+    v /= 1024
+    i++
+  }
+  return `${v.toFixed(1)} ${units[i]}`
+}
+
+const pct = (n?: number): string => (typeof n === 'number' ? `${n.toFixed(1)}%` : '—')
+
+const autoGrid = (min: number): string => `repeat(auto-fill, minmax(min(100%, ${min}px), 1fr))`
+
+const StatTile = ({
+  label,
+  value,
+  hint,
+  emphasis,
+}: {
+  label: string
+  value: ReactNode
+  hint?: string
+  emphasis?: boolean
+}) => (
+  <Card css={emphasis ? { p: '$3', minWidth: 0, borderLeft: '3px solid #3b82f6' } : { p: '$3', minWidth: 0 }}>
+    <Flex direction="column" gap={1} css={{ minWidth: 0 }}>
+      <Text css={{ color: '$grayBlue9', fontSize: '$1', textTransform: 'uppercase', letterSpacing: 0.2 }}>{label}</Text>
+      <Text
+        css={{ fontSize: emphasis ? '$8' : '$6', fontWeight: '$semiBold', color: '$hiContrast', wordBreak: 'break-word' }}
+      >
+        {value}
+      </Text>
+      {hint && <Text css={{ color: '$grayBlue9', fontSize: '$1', lineHeight: 1.4 }}>{hint}</Text>}
+    </Flex>
+  </Card>
+)
+
+const Th = ({ children, right }: { children: ReactNode; right?: boolean }) => (
+  <Box
+    as="th"
+    css={{ p: '$2 $3', color: '$grayBlue9', fontSize: '$1', fontWeight: '$semiBold', textAlign: right ? 'right' : 'left' }}
+  >
+    {children}
+  </Box>
+)
+
+const Td = ({ children, mono, right }: { children: ReactNode; mono?: boolean; right?: boolean }) => (
+  <Box
+    as="td"
+    css={{
+      p: '$2 $3',
+      fontFamily: mono ? 'monospace' : undefined,
+      color: '$hiContrast',
+      textAlign: right ? 'right' : 'left',
+      whiteSpace: 'nowrap',
+    }}
+  >
+    {children}
+  </Box>
+)
+
+// ---- STATIC proof table: REAL measured numbers from the BOOM-vs-JSON valkey benchmark
+// (/root/docs/boom-vs-json-valkey-benchmark-2026-11-08.md). Do NOT alter these numbers. The
+// percentage is the encoded size as a share of the JSON baseline (lower is smaller). ----
+type Proof = { name: string; json: number; boom: number; boomPct: number; q: number; qPct: number }
+const PROOF: Proof[] = [
+  { name: 'heartbeat', json: 322, boom: 274, boomPct: 85, q: 224, qPct: 70 },
+  { name: 'stats', json: 160, boom: 145, boomPct: 91, q: 138, qPct: 86 },
+  { name: 'bans ×50', json: 4683, boom: 1439, boomPct: 31, q: 534, qPct: 11 },
+  { name: 'bans ×500', json: 47341, boom: 11188, boomPct: 24, q: 2784, qPct: 6 },
+]
+
+const ProofTable = () => (
+  <Card css={{ p: 0, overflow: 'hidden' }} data-testid="boom-proof-table">
+    <Box css={{ overflowX: 'auto' }}>
+      <Box as="table" css={{ width: '100%', borderCollapse: 'collapse' }}>
+        <Box as="thead">
+          <Box as="tr" css={{ textAlign: 'left', borderBottom: '1px solid $colors$tableRowBorder' }}>
+            <Th>payload</Th>
+            <Th right>JSON</Th>
+            <Th right>plain BOOM</Th>
+            <Th right>Quantum</Th>
+          </Box>
+        </Box>
+        <Box as="tbody">
+          {PROOF.map((p) => (
+            <Box as="tr" key={p.name} css={{ borderBottom: '1px solid $colors$tableRowBorder' }}>
+              <Td>{p.name}</Td>
+              <Td mono right>
+                {fmt(p.json)} B
+              </Td>
+              <Td mono right>
+                {fmt(p.boom)} B <Badge variant="green">{p.boomPct}%</Badge>
+              </Td>
+              <Td mono right>
+                {fmt(p.q)} B <Badge>{p.qPct}%</Badge>
+              </Td>
+            </Box>
+          ))}
+        </Box>
+      </Box>
+    </Box>
+  </Card>
+)
+
+const NodeTile = ({ name, node }: { name: string; node: BoomNode }) => {
+  const savedPct = node.jsonBytes > 0 ? (node.savedBytes / node.jsonBytes) * 100 : 0
+  return (
+    <Card css={{ p: '$3', minWidth: 0 }} data-testid={`boom-node-${name}`}>
+      <Flex direction="column" gap={2} css={{ minWidth: 0 }}>
+        <Text css={{ fontWeight: '$semiBold', color: '$hiContrast' }}>{name}</Text>
+        <Flex justify="between" css={{ gap: '$2' }}>
+          <Text css={{ color: '$grayBlue9', fontSize: '$1' }}>JSON</Text>
+          <Text css={{ fontFamily: 'monospace' }}>{bytes(node.jsonBytes)}</Text>
+        </Flex>
+        <Flex justify="between" css={{ gap: '$2' }}>
+          <Text css={{ color: '$grayBlue9', fontSize: '$1' }}>BOOM</Text>
+          <Text css={{ fontFamily: 'monospace' }}>{bytes(node.boomBytes)}</Text>
+        </Flex>
+        <Flex justify="between" css={{ gap: '$2' }}>
+          <Text css={{ color: '$grayBlue9', fontSize: '$1' }}>saved</Text>
+          <Text css={{ fontFamily: 'monospace' }}>
+            {bytes(node.savedBytes)} <Badge variant="green">{pct(savedPct)}</Badge>
+          </Text>
+        </Flex>
+        <Text css={{ color: '$grayBlue9', fontSize: '$1' }}>{fmt(node.payloads)} payloads</Text>
+      </Flex>
+    </Card>
+  )
+}
+
+export const BoomView = ({ data }: { data: BoomResponse }) => {
+  const nodeNames = useMemo(() => Object.keys(data.nodes || {}).sort(), [data.nodes])
+
+  return (
+    <Flex direction="column" gap={5} data-testid="boom page" css={{ width: '100%', maxWidth: '100%' }}>
+      <Flex direction="column" gap={3}>
+        <Flex align="center" css={{ gap: '$3', flexWrap: 'wrap' }}>
+          <H2 css={{ fontSize: '$8', color: '$headingDefault' }}>BOOM</H2>
+          <Badge variant="green">pure-Go · CGO_ENABLED=0</Badge>
+        </Flex>
+        <Text css={{ color: '$grayBlue9', fontSize: '$2', lineHeight: 1.5 }}>
+          Cumulative BOOM-vs-JSON byte savings, measured on background planes (the boomhttp middleware and the
+          boomcodec), aggregated swarm-wide from the per-node keys <code>boom:savings:&lt;node&gt;</code> plus this
+          instance&apos;s live counters. BOOM encoding never touches the request hot path in a blocking way.
+        </Text>
+      </Flex>
+
+      {data.degraded && (
+        <Card css={{ p: '$3', backgroundColor: '$orange3', border: '1px solid $colors$orange7' }} data-testid="boom-degraded">
+          <Text css={{ color: '$orange11' }}>
+            BOOM data is degraded: {data.reason || 'valkey unreachable'}. Showing local / partial state.
+          </Text>
+        </Card>
+      )}
+
+      <Flex direction="column" gap={2}>
+        <H2 css={{ fontSize: '$5', color: '$headingDefault' }}>Live totals (cumulative, since task restart)</H2>
+        <Grid css={{ gridTemplateColumns: autoGrid(190), gap: '$3' }}>
+          <StatTile emphasis label="Saved" value={bytes(data.savedBytes)} hint={`${pct(data.savedPct)} smaller than JSON`} />
+          <StatTile label="JSON bytes" value={bytes(data.jsonBytes)} hint="counterfactual JSON size" />
+          <StatTile label="BOOM bytes" value={bytes(data.boomBytes)} hint="actual encoded size on the wire" />
+          <StatTile label="Payloads" value={fmt(data.payloads)} hint="measured encodes" />
+        </Grid>
+      </Flex>
+
+      <Flex direction="column" gap={2}>
+        <H2 css={{ fontSize: '$5', color: '$headingDefault' }}>Per node (live)</H2>
+        {nodeNames.length === 0 ? (
+          <Text css={{ color: '$grayBlue9' }} data-testid="boom-no-nodes">
+            No per-node savings yet (nothing encoded, or the middleware has not published).
+          </Text>
+        ) : (
+          <Grid css={{ gridTemplateColumns: autoGrid(220), gap: '$3' }}>
+            {nodeNames.map((name) => (
+              <NodeTile key={name} name={name} node={data.nodes[name]} />
+            ))}
+          </Grid>
+        )}
+      </Flex>
+
+      <Flex direction="column" gap={2}>
+        <H2 css={{ fontSize: '$5', color: '$headingDefault' }}>Proof: measured BOOM vs JSON</H2>
+        <Text css={{ color: '$grayBlue9', fontSize: '$2', lineHeight: 1.5 }}>
+          Static reference measurements (not live) from the BOOM-vs-JSON valkey benchmark. Percentages are the
+          encoded size as a share of the JSON baseline — lower is smaller. Plain BOOM is shown alongside the Quantum
+          (bulk) codec.
+        </Text>
+        <ProofTable />
+        <Text css={{ color: '$hiContrast', fontSize: '$2', fontStyle: 'italic', lineHeight: 1.5 }} data-testid="boom-verdict">
+          plain BOOM: 15–76% smaller AND 2–4× faster than JSON; Quantum best size but heavy CPU, reserved for bulk.
+        </Text>
+      </Flex>
+    </Flex>
+  )
+}
+
+export const Boom = () => {
+  const { data, error, isLoading } = useBoom()
+
+  return (
+    <Flex direction="column" gap={5}>
+      <PageTitle title="BOOM" />
+      {error && !data ? (
+        <Card css={{ p: '$3', backgroundColor: '$red3', border: '1px solid $colors$red7' }} data-testid="boom-error">
+          <Text css={{ color: '$red11' }}>Failed to load BOOM data: {String(error.message || error)}</Text>
+        </Card>
+      ) : !data ? (
+        <Text css={{ color: '$grayBlue9' }} data-testid="boom-loading">
+          {isLoading ? 'Loading BOOM state…' : 'No BOOM data.'}
+        </Text>
+      ) : data.enabled === false ? (
+        <Text css={{ color: '$grayBlue9' }} data-testid="boom-disabled">
+          BOOM is not enabled on this Traefik instance.
+        </Text>
+      ) : (
+        <BoomView data={data} />
+      )}
+    </Flex>
+  )
+}
+
+export default Boom

@@ -26,6 +26,7 @@ import { PluginsIcon } from 'components/icons/PluginsIcon'
 import InstanceBadge from 'components/InstanceBadge'
 import TooltipText from 'components/TooltipText'
 import { VersionContext } from 'contexts/version'
+import { useBoomEnabled } from 'hooks/use-boom'
 import useTotals from 'hooks/use-overview-totals'
 import ApimDemoNavMenu from 'pages/hub-demo/HubDemoNav'
 import { Route, ROUTES } from 'routes'
@@ -145,6 +146,21 @@ export const SideNav = ({
 
   const isSmallAndResponsive = useMemo(() => isSmallScreen && isResponsive, [isResponsive, isSmallScreen])
 
+  // Item-level nav gate: each route item may be hidden until its backing feature is enabled on
+  // this traefik instance. BOOM is gated by GET /api/boom -> enabled (strict: unknown -> hidden),
+  // so the tab never flashes on an instance with no BOOM middleware and no recorded savings. A
+  // section with no visible items is dropped entirely.
+  const boomEnabled = useBoomEnabled()
+  const navSections = useMemo(() => {
+    const isItemEnabled = (route: Route): boolean => {
+      if (route.path === '/boom') return boomEnabled
+      return true
+    }
+    return ROUTES.map((section) => ({ ...section, items: section.items.filter(isItemEnabled) })).filter(
+      (section) => section.items.length > 0,
+    )
+  }, [boomEnabled])
+
   const totalValueByPath = useMemo<{ [key: string]: number }>(
     () => ({
       '/http/routers': http?.routers,
@@ -235,7 +251,7 @@ export const SideNav = ({
             <InstanceBadge />
           </Flex>
         )}
-        {ROUTES.map((section, index) => (
+        {navSections.map((section, index) => (
           <Flex
             key={`nav-section-${index}`}
             direction="column"

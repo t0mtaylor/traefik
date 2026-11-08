@@ -5,6 +5,7 @@ import {
   LiaCogsSolid,
   LiaHomeSolid,
   LiaCertificateSolid,
+  LiaBoltSolid,
 } from 'react-icons/lia'
 
 export type Route = {
@@ -94,6 +95,17 @@ export const ROUTES: RouteSections[] = [
         activeMatches: ['/udp/services/:name'],
         label: 'UDP Services',
         icon: <LiaServerSolid color="currentColor" size={20} />,
+      },
+    ],
+  },
+  {
+    section: 'security',
+    sectionLabel: 'Security',
+    items: [
+      {
+        path: '/boom',
+        label: 'BOOM',
+        icon: <LiaBoltSolid color="currentColor" size={20} />,
       },
     ],
   },
