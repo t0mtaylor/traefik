@@ -1,0 +1,99 @@
+package dynamic
+
+// Default values for the BoomHTTP middleware. These mirror the application/boom HTTP
+// compression spec (docs/BOOM-HTTP-COMPRESSION-PIPELINE.md) and the reference Traefik plugin.
+const (
+	// BoomHTTPDefaultQuality is the default BOOM compression level (1-11).
+	BoomHTTPDefaultQuality = 6
+	// BoomHTTPDefaultMinLength is the default minimum body size before compression is attempted;
+	// below it, rANS/entropy overhead tends to expand the body, so it is passed through.
+	BoomHTTPDefaultMinLength = 2048
+	// BoomHTTPDefaultSavingsPrefix is the valkey key prefix the middleware publishes this node's
+	// cumulative codec savings under (boom:savings:<node>), read swarm-wide by /api/boom.
+	BoomHTTPDefaultSavingsPrefix = "boom:savings:"
+)
+
+// BoomHTTPDefaultTypes is the default list of compressible MIME types (a response whose
+// Content-Type contains any of these is eligible).
+var BoomHTTPDefaultTypes = []string{
+	"application/json",
+	"text/html",
+	"text/css",
+	"text/javascript",
+	"application/javascript",
+	"application/xml",
+	"text/xml",
+	"text/plain",
+}
+
+// BoomHTTP holds the BOOM response-compression middleware configuration.
+//
+// When a client advertises `Accept-Encoding: boom`, the middleware buffers the response, and if
+// the body is an eligible Content-Type and at least MinLength bytes, re-encodes it with the
+// pure-Go boom-format codec, sets Content-Encoding/Vary/X-Boom-* headers, and emits the compact
+// body. Anything else (no boom hint, too small, wrong type, or a body that would expand) passes
+// through byte-for-byte. It never blocks or errors the request: on any failure it falls back to
+// the original body.
+//
+// The valkey fields are OPTIONAL and used only by a background goroutine that publishes this
+// node's cumulative savings to valkey every few seconds (fail-soft, off the request path) so the
+// /api/boom dashboard can aggregate swarm-wide. They mirror dynamic.WafQueue's connection fields.
+//
+// +k8s:deepcopy-gen=true
+type BoomHTTP struct {
+	// Quality controls the BOOM compression level (1-11, default 6).
+	Quality int `json:"quality,omitempty" toml:"quality,omitempty" yaml:"quality,omitempty" export:"true"`
+	// MinLength is the minimum response body size (bytes) before compression is attempted.
+	MinLength int `json:"minLength,omitempty" toml:"minLength,omitempty" yaml:"minLength,omitempty" export:"true"`
+	// Types lists the MIME types eligible for compression (substring match on Content-Type).
+	Types []string `json:"types,omitempty" toml:"types,omitempty" yaml:"types,omitempty"`
+
+	// ValkeyAddr is a single-node valkey host:port for publishing per-node savings (optional).
+	ValkeyAddr string `json:"valkeyAddr,omitempty" toml:"valkeyAddr,omitempty" yaml:"valkeyAddr,omitempty"`
+	// ValkeySentinels is the list of sentinel host:port endpoints for an HA deployment.
+	ValkeySentinels []string `json:"valkeySentinels,omitempty" toml:"valkeySentinels,omitempty" yaml:"valkeySentinels,omitempty"`
+	// ValkeyMaster is the sentinel master name (required when ValkeySentinels is set).
+	ValkeyMaster string `json:"valkeyMaster,omitempty" toml:"valkeyMaster,omitempty" yaml:"valkeyMaster,omitempty"`
+	// ValkeyPassword is the optional valkey auth password.
+	ValkeyPassword string `json:"valkeyPassword,omitempty" toml:"valkeyPassword,omitempty" yaml:"valkeyPassword,omitempty" loggable:"false"`
+	// ValkeyDB is the valkey database index.
+	ValkeyDB int `json:"valkeyDB,omitempty" toml:"valkeyDB,omitempty" yaml:"valkeyDB,omitempty" export:"true"`
+	// SavingsPrefix is the valkey key prefix the node savings are published under.
+	SavingsPrefix string `json:"savingsPrefix,omitempty" toml:"savingsPrefix,omitempty" yaml:"savingsPrefix,omitempty" export:"true"`
+	// Node overrides the node id in the savings key (defaults to env BOOM_NODE then hostname).
+	Node string `json:"node,omitempty" toml:"node,omitempty" yaml:"node,omitempty" export:"true"`
+}
+
+// SetDefaults sets the default values for a BoomHTTP middleware.
+func (b *BoomHTTP) SetDefaults() {
+	b.Quality = BoomHTTPDefaultQuality
+	b.MinLength = BoomHTTPDefaultMinLength
+	b.Types = append([]string(nil), BoomHTTPDefaultTypes...)
+	b.SavingsPrefix = BoomHTTPDefaultSavingsPrefix
+}
+
+// DeepCopyInto is a deepcopy function, copying the receiver, writing into out. in must be non-nil.
+func (in *BoomHTTP) DeepCopyInto(out *BoomHTTP) {
+	*out = *in
+	if in.Types != nil {
+		in, out := &in.Types, &out.Types
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
+	if in.ValkeySentinels != nil {
+		in, out := &in.ValkeySentinels, &out.ValkeySentinels
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
+	return
+}
+
+// DeepCopy is a deepcopy function, copying the receiver, creating a new BoomHTTP.
+func (in *BoomHTTP) DeepCopy() *BoomHTTP {
+	if in == nil {
+		return nil
+	}
+	out := new(BoomHTTP)
+	in.DeepCopyInto(out)
+	return out
+}

@@ -10,7 +10,7 @@ import fetch from './libs/fetch'
 import { VersionProvider } from 'contexts/version'
 import { useIsDarkMode } from 'hooks/use-theme'
 import ErrorSuspenseWrapper from 'layout/ErrorSuspenseWrapper'
-import { Dashboard, HTTPPages, NotFound, TCPPages, UDPPages, CertificatesPages, Waf } from 'pages'
+import { Dashboard, HTTPPages, NotFound, TCPPages, UDPPages, CertificatesPages, Waf, Boom } from 'pages'
 import { DashboardSkeleton } from 'pages/dashboard/Dashboard'
 import { HubDemoContext, HubDemoProvider } from 'pages/hub-demo/demoNavContext'
 
@@ -49,6 +49,7 @@ export const Routes = () => {
             }
           />
           <Route path="/waf" element={<Waf />} />
+          <Route path="/boom" element={<Boom />} />
           <Route path="/certificates" element={<CertificatesPages.Certificates />} />
           <Route path="/certificates/:name" element={<CertificatesPages.Certificate />} />
           <Route path="/http/routers" element={<HTTPPages.HttpRouters />} />

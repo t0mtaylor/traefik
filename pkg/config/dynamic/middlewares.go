@@ -48,6 +48,7 @@ type Middleware struct {
 	ContentType       *ContentType       `json:"contentType,omitempty" toml:"contentType,omitempty" yaml:"contentType,omitempty" label:"allowEmpty" file:"allowEmpty" kv:"allowEmpty" export:"true"`
 	GrpcWeb           *GrpcWeb           `json:"grpcWeb,omitempty" toml:"grpcWeb,omitempty" yaml:"grpcWeb,omitempty" export:"true"`
 	WafQueue          *WafQueue          `json:"wafQueue,omitempty" toml:"wafQueue,omitempty" yaml:"wafQueue,omitempty" export:"true"`
+	BoomHTTP          *BoomHTTP          `json:"boomHttp,omitempty" toml:"boomHttp,omitempty" yaml:"boomHttp,omitempty" export:"true"`
 
 	Plugin map[string]PluginConf `json:"plugin,omitempty" toml:"plugin,omitempty" yaml:"plugin,omitempty" export:"true"`
 
