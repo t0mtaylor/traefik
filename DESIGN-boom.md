@@ -144,3 +144,41 @@ The request hot path does no BOOM work that can block: the middleware only buffe
 clients) compresses in-process, and **all** valkey I/O — publish and dashboard read — happens on
 background goroutines / the API router, fail-soft with tiny timeouts. A down valkey degrades the
 dashboard to local-only; it never affects request serving.
+
+## 6. `BOOM_WIRE` — two-phase wire migration for inter-instance payloads
+
+Some background-plane payloads are shared between fork instances through valkey as JSON blobs.
+The first is the async WAF's per-node health heartbeat (`waf:health:<node>`, written by
+`pkg/middlewares/wafqueue` and read by `GET /api/waf`), plus the worker heartbeat
+(`waf:health:worker:<consumer>`). Re-encoding these with BOOM lets WAF's byte savings aggregate
+onto the `/api/boom` dashboard alongside the HTTP middleware's.
+
+Flipping a shared wire format across a swarm cannot be atomic — a `docker service update` rolls
+tasks one at a time, so for a while old tasks (JSON) and new tasks (BOOM) coexist and read each
+other's keys. A naive swap would make a JSON-only reader choke on a peer's BOOM key (or vice
+versa). The fix is an **asymmetric flag** and a **read-both decoder**, in `pkg/boomcodec`:
+
+- `WireEnabled()` reads env `BOOM_WIRE` (`1`/`true`/`yes`/`on`, case-insensitive; **default OFF**).
+- `MarshalWire(v)` — **writers**: BOOM via `Marshal` (records bytes-saved) **only when the flag is
+  on**; otherwise plain `json.Marshal`, byte-for-byte as before BOOM. Structs are normalised to a
+  generic map first (boom.Encode takes only maps/slices/scalars) via a json round-trip, so BOOM
+  keys match the type's json tags. Any BOOM error falls back to JSON — a write is never lost.
+- `UnmarshalWire(data, out)` — **readers**: **always reads-both**, independent of the flag. BOOM
+  bytes are BOOM-decoded, anything else JSON-decoded (`Unmarshal`), then mapped into the typed
+  `out`. This unconditional read-both is the migration's safety guarantee.
+
+**Rollout:**
+
+1. **Phase 1 — deploy with `BOOM_WIRE` off (or unset).** Every task now *reads both* formats but
+   still *writes JSON*. Nothing on the wire changes; a mixed old/new fleet is safe because new
+   tasks read exactly what old tasks write.
+2. **Phase 2 — flip `BOOM_WIRE` on fleet-wide** (all tasks already read-both). As each task
+   restarts it begins writing BOOM; peers still on JSON decode it fine, and this task decodes
+   their JSON fine. WAF's bytes-saved then start folding onto `/api/boom`.
+
+Never flip Phase 2 before Phase 1 has fully rolled — a BOOM writer in front of a JSON-only reader
+is the one unsafe ordering, and keeping the decoder read-both-from-Phase-1 is what forecloses it.
+
+The INCRBY stat counters (`waf:stats:<node>:<field>`) are **not** JSON and are untouched — they
+stay plain integer `INCRBY`/`SET`. This is a background-plane encoding change only; the request
+hot path does no BOOM work.

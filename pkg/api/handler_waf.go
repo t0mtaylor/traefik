@@ -12,6 +12,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 	"github.com/rs/zerolog/log"
+	"github.com/traefik/traefik/v3/pkg/boomcodec"
 	"github.com/traefik/traefik/v3/pkg/config/dynamic"
 )
 
@@ -210,8 +211,8 @@ type workerHealth struct {
 
 // WAFResponse is the /api/waf payload.
 type WAFResponse struct {
-	Degraded   bool                `json:"degraded"`
-	Reason     string              `json:"reason,omitempty"`
+	Degraded bool   `json:"degraded"`
+	Reason   string `json:"reason,omitempty"`
 	// Enabled is true when a WafQueue middleware is configured on THIS traefik instance
 	// (independent of valkey reachability). The dashboard shows the WAF tab only when true,
 	// so the internal (WAF-free) instance hides it while external shows it.
@@ -358,13 +359,15 @@ func (h *Handler) applyHealth(resp *WAFResponse, conn wafConn, health map[string
 	for key, val := range health {
 		if strings.HasPrefix(key, wafWorkerHealthPrefix) {
 			var wh workerHealth
-			if json.Unmarshal([]byte(val), &wh) == nil {
+			// Read-both: accepts a BOOM- or JSON-encoded worker heartbeat.
+			if boomcodec.UnmarshalWire([]byte(val), &wh) == nil {
 				workers = append(workers, wh)
 			}
 			continue
 		}
 		var nh nodeHealthWire
-		if json.Unmarshal([]byte(val), &nh) != nil {
+		// Read-both: accepts a BOOM- or JSON-encoded node heartbeat.
+		if boomcodec.UnmarshalWire([]byte(val), &nh) != nil {
 			continue
 		}
 		node := nh.Node
