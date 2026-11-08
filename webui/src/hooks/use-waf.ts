@@ -69,6 +69,7 @@ export type WafResponse = {
   degraded: boolean
   reason?: string
   timestamp: number
+  enabled?: boolean // WafQueue middleware configured on this instance (gates the nav tab)
   mode: string // 'shadow' | 'enforce' | 'unknown'
   middleware?: string
   queue: { depth: number; pending: number; stream: string; group: string }
@@ -107,3 +108,11 @@ const useWaf = (): { data?: WafResponse; error?: Error; isLoading: boolean } => 
 }
 
 export default useWaf
+
+// useWafEnabled returns true only when a WafQueue middleware is configured on this traefik
+// instance (GET /api/waf -> enabled). Gates the WAF nav tab. One-shot (no polling) and strict:
+// unknown/loading -> false, so the tab never flashes on the internal (WAF-free) instance.
+export const useWafEnabled = (): boolean => {
+  const { data } = useSWR<WafResponse>('/waf', { revalidateOnFocus: false })
+  return data?.enabled === true
+}

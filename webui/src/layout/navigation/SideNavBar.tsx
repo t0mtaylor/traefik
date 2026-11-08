@@ -27,6 +27,7 @@ import InstanceBadge from 'components/InstanceBadge'
 import TooltipText from 'components/TooltipText'
 import { VersionContext } from 'contexts/version'
 import useTotals from 'hooks/use-overview-totals'
+import { useWafEnabled } from 'hooks/use-waf'
 import ApimDemoNavMenu from 'pages/hub-demo/HubDemoNav'
 import { Route, ROUTES } from 'routes'
 
@@ -144,6 +145,11 @@ export const SideNav = ({
   }, [isExpanded, windowSize.width])
 
   const isSmallAndResponsive = useMemo(() => isSmallScreen && isResponsive, [isResponsive, isSmallScreen])
+  const wafEnabled = useWafEnabled()
+  const navSections = useMemo(
+    () => (wafEnabled ? ROUTES : ROUTES.filter((s) => s.section !== 'waf')),
+    [wafEnabled],
+  )
 
   const totalValueByPath = useMemo<{ [key: string]: number }>(
     () => ({
@@ -235,7 +241,7 @@ export const SideNav = ({
             <InstanceBadge />
           </Flex>
         )}
-        {ROUTES.map((section, index) => (
+        {navSections.map((section, index) => (
           <Flex
             key={`nav-section-${index}`}
             direction="column"

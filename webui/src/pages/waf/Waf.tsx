@@ -555,6 +555,10 @@ export const Waf = () => {
         <Text css={{ color: '$grayBlue9' }} data-testid="waf-loading">
           {isLoading ? 'Loading WAF state…' : 'No WAF data.'}
         </Text>
+      ) : data.enabled === false ? (
+        <Text css={{ color: '$grayBlue9' }} data-testid="waf-disabled">
+          WAF is not enabled on this Traefik instance.
+        </Text>
       ) : (
         <WafView data={data} />
       )}

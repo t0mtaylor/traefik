@@ -212,6 +212,10 @@ type workerHealth struct {
 type WAFResponse struct {
 	Degraded   bool                `json:"degraded"`
 	Reason     string              `json:"reason,omitempty"`
+	// Enabled is true when a WafQueue middleware is configured on THIS traefik instance
+	// (independent of valkey reachability). The dashboard shows the WAF tab only when true,
+	// so the internal (WAF-free) instance hides it while external shows it.
+	Enabled    bool                `json:"enabled"`
 	Timestamp  int64               `json:"timestamp"` // unix millis
 	Mode       string              `json:"mode"`
 	Middleware string              `json:"middleware,omitempty"`
@@ -249,6 +253,7 @@ func (h *Handler) getWAF(rw http.ResponseWriter, request *http.Request) {
 	conn := h.wafConn()
 	resp := WAFResponse{
 		Timestamp:  time.Now().UnixMilli(),
+		Enabled:    conn.found,
 		Mode:       conn.mode,
 		Middleware: conn.middleware,
 		Nodes:      map[string]*wafNode{},
