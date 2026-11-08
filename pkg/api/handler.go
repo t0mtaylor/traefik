@@ -71,6 +71,10 @@ type Handler struct {
 	// GET /api/boom. boomMu guards its one-time construction. (BOOM foundation, fork-only.)
 	boomStore boomReader
 	boomMu    sync.Mutex
+	// aibotsStore is the lazily-built (or test-injected) read-only valkey reader backing
+	// GET /api/aibots. aibotsMu guards its one-time construction. (AI bots monitor, fork-only.)
+	aibotsStore aibotsReader
+	aibotsMu    sync.Mutex
 }
 
 // NewBuilder returns a http.Handler builder based on runtime.Configuration.
@@ -146,6 +150,8 @@ func (h *Handler) createRouter() *mux.Router {
 	apiRouter.Methods(http.MethodGet).Path("/api/waf").HandlerFunc(h.getWAF)
 	// BOOM foundation read-only dashboard endpoint (fork-only). Inherits the API router auth + host.
 	apiRouter.Methods(http.MethodGet).Path("/api/boom").HandlerFunc(h.getBOOM)
+	// AI bots monitor read-only dashboard endpoint (fork-only). Inherits the API router auth + host.
+	apiRouter.Methods(http.MethodGet).Path("/api/aibots").HandlerFunc(h.getAIBots)
 
 	version.Handler{}.Append(apiRouter)
 

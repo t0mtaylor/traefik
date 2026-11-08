@@ -23,6 +23,7 @@ import (
 	"github.com/traefik/traefik/v3/pkg/middlewares/gatewayapi/headermodifier"
 	gapiredirect "github.com/traefik/traefik/v3/pkg/middlewares/gatewayapi/redirect"
 	"github.com/traefik/traefik/v3/pkg/middlewares/gatewayapi/urlrewrite"
+	"github.com/traefik/traefik/v3/pkg/middlewares/aibots"
 	"github.com/traefik/traefik/v3/pkg/middlewares/grpcweb"
 	"github.com/traefik/traefik/v3/pkg/middlewares/wafqueue"
 	"github.com/traefik/traefik/v3/pkg/middlewares/headers"
@@ -254,6 +255,16 @@ func (b *Builder) buildConstructor(ctx context.Context, middlewareName string) (
 		}
 		middleware = func(next http.Handler) (http.Handler, error) {
 			return boomhttp.New(ctx, next, *config.BoomHTTP, middlewareName)
+		}
+	}
+	// AIBots (AI bots monitor, fork-only). Defaults to monitor/observe-only; fails open everywhere
+	// and never touches valkey on the request hot path.
+	if config.AIBots != nil {
+		if middleware != nil {
+			return nil, badConf
+		}
+		middleware = func(next http.Handler) (http.Handler, error) {
+			return aibots.New(ctx, next, *config.AIBots, middlewareName)
 		}
 	}
 

@@ -1179,6 +1179,11 @@ func (in *Middleware) DeepCopyInto(out *Middleware) {
 		*out = new(BoomHTTP)
 		(*in).DeepCopyInto(*out)
 	}
+	if in.AIBots != nil {
+		in, out := &in.AIBots, &out.AIBots
+		*out = new(AIBots)
+		(*in).DeepCopyInto(*out)
+	}
 	if in.Plugin != nil {
 		in, out := &in.Plugin, &out.Plugin
 		*out = make(map[string]PluginConf, len(*in))
