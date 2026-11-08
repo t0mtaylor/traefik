@@ -7,6 +7,7 @@ import {
   LiaCertificateSolid,
   LiaShieldAltSolid,
   LiaBoltSolid,
+  LiaBanSolid,
 } from 'react-icons/lia'
 
 export type Route = {
@@ -112,6 +113,11 @@ export const ROUTES: RouteSections[] = [
         path: '/boom',
         label: 'BOOM',
         icon: <LiaBoltSolid color="currentColor" size={20} />,
+      },
+      {
+        path: '/ttdf',
+        label: 'TTDF',
+        icon: <LiaBanSolid color="currentColor" size={20} />,
       },
     ],
   },

@@ -28,6 +28,7 @@ import TooltipText from 'components/TooltipText'
 import { VersionContext } from 'contexts/version'
 import { useBoomEnabled } from 'hooks/use-boom'
 import useTotals from 'hooks/use-overview-totals'
+import { useTtdfEnabled } from 'hooks/use-ttdf'
 import { useWafEnabled } from 'hooks/use-waf'
 import ApimDemoNavMenu from 'pages/hub-demo/HubDemoNav'
 import { Route, ROUTES } from 'routes'
@@ -148,6 +149,7 @@ export const SideNav = ({
   const isSmallAndResponsive = useMemo(() => isSmallScreen && isResponsive, [isResponsive, isSmallScreen])
   const wafEnabled = useWafEnabled()
   const boomEnabled = useBoomEnabled()
+  const ttdfEnabled = useTtdfEnabled()
 
   // Item-level nav gate: a route item is hidden until its backing feature is enabled on THIS
   // traefik instance (strict: unknown -> hidden), so a tab never flashes on an instance that has
@@ -156,12 +158,13 @@ export const SideNav = ({
     const isItemEnabled = (route: Route): boolean => {
       if (route.path === '/waf') return wafEnabled
       if (route.path === '/boom') return boomEnabled
+      if (route.path === '/ttdf') return ttdfEnabled
       return true
     }
     return ROUTES.map((section) => ({ ...section, items: section.items.filter(isItemEnabled) })).filter(
       (section) => section.items.length > 0,
     )
-  }, [wafEnabled, boomEnabled])
+  }, [wafEnabled, boomEnabled, ttdfEnabled])
 
   const totalValueByPath = useMemo<{ [key: string]: number }>(
     () => ({
