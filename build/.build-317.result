@@ -1,0 +1,2 @@
+OK waf-dash tag=localhost:5000/traefik:3.7.17-waf-dash-7477b0892 sha=7477b0892 digest=localhost:5000/traefik@sha256:e358191b6e81bdd1c643c9f39952b4ea08c4ed84712f6991e2e6c259625c4b0b
+DONE rc=1

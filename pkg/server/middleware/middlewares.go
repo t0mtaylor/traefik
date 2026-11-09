@@ -25,7 +25,6 @@ import (
 	"github.com/traefik/traefik/v3/pkg/middlewares/gatewayapi/urlrewrite"
 	"github.com/traefik/traefik/v3/pkg/middlewares/aibots"
 	"github.com/traefik/traefik/v3/pkg/middlewares/grpcweb"
-	"github.com/traefik/traefik/v3/pkg/middlewares/wafqueue"
 	"github.com/traefik/traefik/v3/pkg/middlewares/headers"
 	"github.com/traefik/traefik/v3/pkg/middlewares/inflightreq"
 	"github.com/traefik/traefik/v3/pkg/middlewares/ingressnginx/approot"
@@ -44,6 +43,8 @@ import (
 	"github.com/traefik/traefik/v3/pkg/middlewares/retry"
 	"github.com/traefik/traefik/v3/pkg/middlewares/stripprefix"
 	"github.com/traefik/traefik/v3/pkg/middlewares/stripprefixregex"
+	"github.com/traefik/traefik/v3/pkg/middlewares/ttdfblock"
+	"github.com/traefik/traefik/v3/pkg/middlewares/wafqueue"
 	"github.com/traefik/traefik/v3/pkg/server/provider"
 	"github.com/traefik/traefik/v3/pkg/server/recursion"
 )
@@ -265,6 +266,17 @@ func (b *Builder) buildConstructor(ctx context.Context, middlewareName string) (
 		}
 		middleware = func(next http.Handler) (http.Handler, error) {
 			return aibots.New(ctx, next, *config.AIBots, middlewareName)
+		}
+	}
+
+	// TTDFBlock (TTDF blocker, fork-only). Defaults to monitor/evidence-only; fails open
+	// everywhere — the request hot path never waits on valkey or the TTDF API.
+	if config.TTDFBlock != nil {
+		if middleware != nil {
+			return nil, badConf
+		}
+		middleware = func(next http.Handler) (http.Handler, error) {
+			return ttdfblock.New(ctx, next, *config.TTDFBlock, middlewareName)
 		}
 	}
 

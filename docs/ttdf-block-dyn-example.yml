@@ -1,0 +1,61 @@
+# Example dynamic config for the TTDF blocker middleware (ttdfBlock).
+#
+# Roll out in two steps:
+#   1. MONITOR on a LOW-RISK trap/abuse router first. Confirm submissions on /api/ttdf and that
+#      TTDF received the evidence (non-destructive ban events only — nothing is firewall-blocked).
+#   2. Only then flip a NARROW router to ENFORCE (monitor: false). Never edge-wide.
+#
+# Safety: monitor is the default (omit `monitor` and it is observe-only). A trusted-proxy /
+# Wikimedia / whitelisted IP is NEVER submitted. Keep the kill switch reachable (config below or
+# `SET ttdf:killswitch 1` in valkey).
+
+http:
+  middlewares:
+    # --- Step 1: MONITOR (default; evidence-only). Attach to a trap/honeypot/abuse router. ---
+    ttdf-monitor:
+      ttdfBlock:
+        # monitor: true           # the default — observe-only, submits only the ban event
+        apiEndpoint: "https://ttdf.thetomtaylor.co.uk/api/webhook.php"
+        apiKey: "REPLACE_WITH_TTDF_API_KEY"   # loggable:"false" — never exported/logged
+        apiVersion: "1"
+        jail: "traefik"
+        serverName: "mx01"        # or leave empty to use the hostname
+        # Shared ttdf-valkey (same instance as the WAF).
+        valkeyAddr: "ttdf-valkey:6379"
+        valkeyDB: 0
+        # Real-IP resolution + whitelist (CDN/owner/CGNAT). Wikimedia ranges are added
+        # automatically; these are NEVER submitted.
+        trustedProxies:
+          - "103.21.244.0/22"     # Cloudflare (sample — use the full set in production)
+          - "173.245.48.0/20"
+          - "13.32.0.0/15"        # CloudFront (sample)
+          - "10.0.0.0/8"          # internal proxies
+        realIPHeaders: ["CF-Connecting-IP", "X-Real-Ip", "X-Forwarded-For"]
+        whitelistKeys: ["ttdf:wl:owner", "ttdf:wl:cgnat"]
+        # Dedupe + rate guardrails.
+        dedupeTTL: "1h"           # one submission per IP per hour, swarm-wide
+        rateLimitPerMin: 30       # global cap
+        # killSwitch: true        # or: SET ttdf:killswitch 1 in valkey
+
+    # --- Step 2: ENFORCE (firewall-tier add_long_term_block). Attach to a NARROW router only. ---
+    ttdf-enforce:
+      ttdfBlock:
+        monitor: false            # ENFORCE — only this enables add_long_term_block
+        apiEndpoint: "https://ttdf.thetomtaylor.co.uk/api/webhook.php"
+        apiKey: "REPLACE_WITH_TTDF_API_KEY"
+        apiVersion: "1"
+        blockType: "permanent"
+        banTTL: "0s"              # 0 ⇒ permanent (duration_days 0)
+        reason: "traefik ttdf-block: abuse router hit"
+        valkeyAddr: "ttdf-valkey:6379"
+        trustedProxies: ["103.21.244.0/22", "10.0.0.0/8"]
+        dedupeTTL: "1h"
+        rateLimitPerMin: 10       # keep the enforce cap tight
+
+  routers:
+    # A low-risk trap router: every hit is an offender → monitor submission.
+    honeypot:
+      rule: "PathPrefix(`/.env`) || PathPrefix(`/wp-login.php`) || PathPrefix(`/admin.php`)"
+      entryPoints: ["websecure"]
+      service: "noop@internal"
+      middlewares: ["ttdf-monitor@file"]

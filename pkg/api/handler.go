@@ -75,6 +75,10 @@ type Handler struct {
 	// GET /api/aibots. aibotsMu guards its one-time construction. (AI bots monitor, fork-only.)
 	aibotsStore aibotsReader
 	aibotsMu    sync.Mutex
+	// ttdfStore is the lazily-built (or test-injected) read-only valkey reader backing
+	// GET /api/ttdf. ttdfMu guards its one-time construction. (TTDF blocker, fork-only.)
+	ttdfStore ttdfReader
+	ttdfMu    sync.Mutex
 }
 
 // NewBuilder returns a http.Handler builder based on runtime.Configuration.
@@ -152,6 +156,8 @@ func (h *Handler) createRouter() *mux.Router {
 	apiRouter.Methods(http.MethodGet).Path("/api/boom").HandlerFunc(h.getBOOM)
 	// AI bots monitor read-only dashboard endpoint (fork-only). Inherits the API router auth + host.
 	apiRouter.Methods(http.MethodGet).Path("/api/aibots").HandlerFunc(h.getAIBots)
+	// TTDF blocker read-only dashboard endpoint (fork-only). Inherits the API router auth + host.
+	apiRouter.Methods(http.MethodGet).Path("/api/ttdf").HandlerFunc(h.getTTDF)
 
 	version.Handler{}.Append(apiRouter)
 

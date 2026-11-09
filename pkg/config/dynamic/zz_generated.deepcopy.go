@@ -1184,6 +1184,11 @@ func (in *Middleware) DeepCopyInto(out *Middleware) {
 		*out = new(AIBots)
 		(*in).DeepCopyInto(*out)
 	}
+	if in.TTDFBlock != nil {
+		in, out := &in.TTDFBlock, &out.TTDFBlock
+		*out = new(TTDFBlock)
+		(*in).DeepCopyInto(*out)
+	}
 	if in.Plugin != nil {
 		in, out := &in.Plugin, &out.Plugin
 		*out = make(map[string]PluginConf, len(*in))

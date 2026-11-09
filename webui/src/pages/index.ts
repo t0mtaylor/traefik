@@ -7,5 +7,6 @@ export { Dashboard } from './dashboard/Dashboard'
 export { Waf } from './waf'
 export { Boom } from './boom'
 export { AIBots } from './aibots'
+export { TTDF } from './ttdf'
 export { NotFound } from './NotFound'
 export { HTTPPages, TCPPages, UDPPages, CertificatesPages }

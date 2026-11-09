@@ -50,6 +50,7 @@ type Middleware struct {
 	WafQueue          *WafQueue          `json:"wafQueue,omitempty" toml:"wafQueue,omitempty" yaml:"wafQueue,omitempty" export:"true"`
 	BoomHTTP          *BoomHTTP          `json:"boomHttp,omitempty" toml:"boomHttp,omitempty" yaml:"boomHttp,omitempty" export:"true"`
 	AIBots            *AIBots            `json:"aiBots,omitempty" toml:"aiBots,omitempty" yaml:"aiBots,omitempty" export:"true"`
+	TTDFBlock         *TTDFBlock         `json:"ttdfBlock,omitempty" toml:"ttdfBlock,omitempty" yaml:"ttdfBlock,omitempty" export:"true"`
 
 	Plugin map[string]PluginConf `json:"plugin,omitempty" toml:"plugin,omitempty" yaml:"plugin,omitempty" export:"true"`
 
