@@ -19,6 +19,8 @@ package boomcodec
 
 import (
 	"encoding/json"
+	"os"
+	"strings"
 	"sync/atomic"
 
 	boom "github.com/t0mtaylor/boom-format/plugins/go/boom"
@@ -85,4 +87,74 @@ func AddHTTPSavings(originalBytes, compressedBytes int) {
 // and the number of payloads measured.
 func Savings() (jsonBytes, boomBytes, payloads uint64) {
 	return jsonBytesCtr.Load(), boomBytesCtr.Load(), payloadsCtr.Load()
+}
+
+// WireEnabled reports whether BOOM wire encoding is enabled for inter-instance background-plane
+// payloads, via the BOOM_WIRE env flag (accepting 1/true/yes/on, case-insensitive). Default OFF.
+//
+// This gate ONLY controls whether WRITERS emit BOOM; decoders always read-both (see
+// UnmarshalWire). That asymmetry is what makes the two-phase fleet migration safe: roll out a
+// build that reads-both everywhere with BOOM_WIRE off (still writing JSON), then once every task
+// can decode BOOM, flip BOOM_WIRE on fleet-wide. No task ever receives a format it cannot read,
+// so a staggered swarm roll never hits a mixed-fleet decode failure.
+func WireEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("BOOM_WIRE"))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
+// MarshalWire encodes v for an inter-instance payload honouring the BOOM_WIRE flag. When the flag
+// is OFF it returns plain JSON, byte-for-byte as before BOOM existed. When ON it returns BOOM
+// bytes via Marshal (which also records the bytes saved vs JSON onto the /api/boom counters).
+//
+// boom.Encode only accepts maps, slices and scalars, so a struct (e.g. a health heartbeat) is
+// first normalised to a generic value via a JSON round-trip, which also makes the BOOM object's
+// keys match the type's json tags. On ANY normalisation or BOOM-encode error it falls back to
+// JSON so a background write is never lost; the read side reads-both regardless.
+func MarshalWire(v any) ([]byte, error) {
+	if !WireEnabled() {
+		return json.Marshal(v)
+	}
+	gv, err := toGeneric(v)
+	if err != nil {
+		return json.Marshal(v)
+	}
+	b, err := Marshal(gv)
+	if err != nil {
+		return json.Marshal(v)
+	}
+	return b, nil
+}
+
+// UnmarshalWire decodes an inter-instance payload (BOOM or JSON) into the typed value out. It
+// ALWAYS reads-both, independent of BOOM_WIRE: BOOM bytes are BOOM-decoded, anything else is
+// JSON-decoded (via Unmarshal), then the decoded generic value is mapped into out through a JSON
+// round-trip. This unconditional read-both is the guarantee that a mixed fleet mid-migration can
+// always decode a peer's heartbeat whichever format it was written in.
+func UnmarshalWire(data []byte, out any) error {
+	v, err := Unmarshal(data)
+	if err != nil {
+		return err
+	}
+	jb, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(jb, out)
+}
+
+// toGeneric reduces an arbitrary value (including a struct) to the generic map/slice/scalar shape
+// boom.Encode accepts, via a JSON round-trip so json tags are honoured.
+func toGeneric(v any) (any, error) {
+	jb, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	var out any
+	if err := json.Unmarshal(jb, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }

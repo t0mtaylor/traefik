@@ -14,7 +14,6 @@ package wafqueue
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/netip"
 	"regexp"
@@ -23,6 +22,7 @@ import (
 
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
+	"github.com/traefik/traefik/v3/pkg/boomcodec"
 	"github.com/traefik/traefik/v3/pkg/config/dynamic"
 	"github.com/traefik/traefik/v3/pkg/middlewares"
 )
@@ -503,7 +503,9 @@ func (m *wafQueue) publishHealth(ctx context.Context) {
 		ReadTimeoutMs:    valkeyReadTimeout.Milliseconds(),
 		WriteTimeoutMs:   valkeyWriteTimeout.Milliseconds(),
 	}
-	b, err := json.Marshal(h)
+	// Flag-gated wire encoding: BOOM when BOOM_WIRE is on (savings fold onto /api/boom),
+	// otherwise plain JSON exactly as before. The reader (handler_waf.applyHealth) reads-both.
+	b, err := boomcodec.MarshalWire(h)
 	if err != nil {
 		return
 	}
