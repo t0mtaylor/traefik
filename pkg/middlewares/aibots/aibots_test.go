@@ -9,6 +9,7 @@ import (
 
 	"github.com/rs/zerolog"
 	"github.com/traefik/traefik/v3/pkg/config/dynamic"
+	"github.com/traefik/traefik/v3/pkg/boomcodec"
 )
 
 // ---- fakes ----
@@ -347,5 +348,41 @@ func TestEmbeddedList_NonEmpty(t *testing.T) {
 		if r.Token == "" || !valid[r.Category] {
 			t.Fatalf("bad record: %+v", r)
 		}
+	}
+}
+
+
+// TestPublishHealth_WritesDecodableHeartbeat is a regression test for the heartbeat that showed
+// the dashboard valkey link as DOWN even while stats flushed fine: publishHealth used
+// boomcodec.Marshal on a Go struct, which boom.Encode rejects ("unsupported type"), so no
+// heartbeat was ever written. It must publish a decodable heartbeat under aibots:health:<node>.
+func TestPublishHealth_WritesDecodableHeartbeat(t *testing.T) {
+	fs := &fakeStore{}
+	a, _ := testAI(t, true, 403, sampleRecs)
+	a.store = fs
+	a.stats = newStatsCollector(fs, "aibots:stats:", "testnode")
+	a.valkeyEndpoint = "ttdf-valkey-proxy:6382"
+
+	a.publishHealth(context.Background())
+
+	if fs.healthKey == "" || len(fs.healthVal) == 0 {
+		t.Fatalf("publishHealth wrote no heartbeat (struct-encode regression): key=%q len=%d", fs.healthKey, len(fs.healthVal))
+	}
+	if fs.healthKey != "aibots:health:testnode" {
+		t.Fatalf("health key = %q, want aibots:health:testnode", fs.healthKey)
+	}
+	v, err := boomcodec.Unmarshal(fs.healthVal)
+	if err != nil {
+		t.Fatalf("heartbeat not decodable: %v", err)
+	}
+	m, ok := v.(map[string]interface{})
+	if !ok {
+		t.Fatalf("heartbeat decoded to %T, want map", v)
+	}
+	if m["node"] != "testnode" {
+		t.Fatalf("heartbeat node = %v, want testnode", m["node"])
+	}
+	if m["mode"] != "monitor" {
+		t.Fatalf("heartbeat mode = %v, want monitor", m["mode"])
 	}
 }
