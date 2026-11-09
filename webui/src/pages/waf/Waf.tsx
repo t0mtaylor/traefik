@@ -1,6 +1,7 @@
 import { Badge, Box, Card, Flex, Grid, H2, Text, Tooltip } from '@traefik-labs/faency'
 import { ReactNode, useMemo } from 'react'
 
+import ServedByLine from 'components/ServedByLine'
 import useWaf, { WafBan, WafConfig, WafConnHealth, WafNode, WafResponse, WafWorker } from 'hooks/use-waf'
 import PageTitle from 'layout/PageTitle'
 
@@ -340,6 +341,14 @@ const NodeTile = ({ name, node, conn }: { name: string; node: WafNode; conn?: Wa
           <Metric key={c.key} label={c.label} value={nodeValue(node, c.key)} desc={c.desc} tone={c.tone} />
         ))}
       </Grid>
+      {(conn?.nodeName || conn?.container || conn?.version) && (
+        <Text
+          data-testid="node-provenance"
+          css={{ color: '$grayBlue9', fontSize: '$1', fontFamily: 'monospace', wordBreak: 'break-all', lineHeight: 1.3 }}
+        >
+          {[conn?.nodeName, conn?.container, conn?.version].filter(Boolean).join(' \u00b7 ')}
+        </Text>
+      )}
       <Text css={{ color: '$grayBlue9', fontSize: '$1' }}>counters refreshed: {ago(node.lastRefresh)}</Text>
     </Flex>
   </Card>
@@ -384,6 +393,7 @@ export const WafView = ({ data }: { data: WafResponse }) => {
           )}
         </Flex>
         <ModeBanner mode={data.mode} />
+        <ServedByLine servedBy={data.servedBy} />
       </Flex>
 
       {data.degraded && (

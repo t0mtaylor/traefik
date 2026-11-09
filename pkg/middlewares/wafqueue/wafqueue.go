@@ -23,6 +23,7 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"github.com/traefik/traefik/v3/pkg/boomcodec"
+	"github.com/traefik/traefik/v3/pkg/instanceinfo"
 	"github.com/traefik/traefik/v3/pkg/config/dynamic"
 	"github.com/traefik/traefik/v3/pkg/middlewares"
 )
@@ -461,6 +462,10 @@ func (m *wafQueue) healthLoop(ctx context.Context, interval time.Duration) {
 // dashboard never needs a synchronous valkey ping. No secret is ever included.
 type nodeHealth struct {
 	Node             string `json:"node"`
+	// NodeName/Container/Version identify WHICH container on WHICH node published this heartbeat.
+	NodeName         string `json:"nodeName"`
+	Container        string `json:"container"`
+	Version          string `json:"version"`
 	TS               int64  `json:"ts"` // heartbeat publish time (ms); staleness is measured from this
 	Endpoint         string `json:"endpoint"`
 	BreakerState     string `json:"breakerState"` // closed|open|half-open
@@ -485,8 +490,12 @@ func (m *wafQueue) publishHealth(ctx context.Context) {
 		return
 	}
 	snap := m.breaker.snapshot()
+	id := instanceinfo.Get()
 	h := nodeHealth{
 		Node:             m.stats.node,
+		NodeName:         id.NodeName,
+		Container:        id.Container,
+		Version:          id.Version,
 		TS:               time.Now().UnixMilli(),
 		Endpoint:         m.valkeyEndpoint,
 		BreakerState:     snap.State,

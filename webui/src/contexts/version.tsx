@@ -6,12 +6,14 @@ type VersionContextProps = {
   showHubButton: boolean
   version: string
   dashboardName: string
+  servedBy?: API.ServedBy
 }
 
 export const VersionContext = createContext<VersionContextProps>({
   showHubButton: false,
   version: '',
   dashboardName: '',
+  servedBy: undefined,
 })
 
 type VersionProviderProps = {
@@ -22,6 +24,7 @@ export const VersionProvider = ({ children }: VersionProviderProps) => {
   const [showHubButton, setShowHubButton] = useState(false)
   const [version, setVersion] = useState('')
   const [dashboardName, setDashboardName] = useState('')
+  const [servedBy, setServedBy] = useState<API.ServedBy | undefined>(undefined)
 
   useEffect(() => {
     const fetchVersion = async () => {
@@ -34,6 +37,7 @@ export const VersionProvider = ({ children }: VersionProviderProps) => {
         setShowHubButton(!data.disableDashboardAd)
         setVersion(data.Version)
         setDashboardName(data.dashboardName || '')
+        setServedBy(data.servedBy)
       } catch (err) {
         console.error(err)
       }
@@ -42,5 +46,7 @@ export const VersionProvider = ({ children }: VersionProviderProps) => {
     fetchVersion()
   }, [])
 
-  return <VersionContext.Provider value={{ showHubButton, version, dashboardName }}>{children}</VersionContext.Provider>
+  return (
+    <VersionContext.Provider value={{ showHubButton, version, dashboardName, servedBy }}>{children}</VersionContext.Provider>
+  )
 }

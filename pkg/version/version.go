@@ -25,6 +25,11 @@ var (
 	DisableDashboardAd = false
 	// DashboardName holds the custom name for the dashboard.
 	DashboardName = ""
+	// ServedBy, when non-nil, is added to the /api/version response as the "servedBy" field so
+	// the dashboard can show which container/node/version answered. It is set externally (by
+	// pkg/api at router build) to avoid an import cycle: pkg/instanceinfo imports this package
+	// for Version + DashboardName, so this package must not import pkg/instanceinfo.
+	ServedBy any
 )
 
 // Handler expose version routes.
@@ -45,12 +50,14 @@ func (v Handler) Append(router *mux.Router) {
 				UUID               string    `json:"uuid,omitempty"`
 				DisableDashboardAd bool      `json:"disableDashboardAd,omitempty"`
 				DashboardName      string    `json:"dashboardName,omitempty"`
+				ServedBy           any       `json:"servedBy,omitempty"`
 			}{
 				Version:            Version,
 				Codename:           Codename,
 				StartDate:          StartDate,
 				DisableDashboardAd: DisableDashboardAd,
 				DashboardName:      DashboardName,
+				ServedBy:           ServedBy,
 			}
 
 			if err := templatesRenderer.JSON(response, http.StatusOK, v); err != nil {

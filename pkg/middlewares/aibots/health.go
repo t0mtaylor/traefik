@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/traefik/traefik/v3/pkg/boomcodec"
+	"github.com/traefik/traefik/v3/pkg/instanceinfo"
 )
 
 // healthKeyPrefix + healthTTL control the connection-health heartbeat the background plane
@@ -22,6 +23,14 @@ const (
 // No secret is ever included.
 type nodeHealth struct {
 	Node          string `json:"node"`
+	// Middleware is this heartbeat's middleware name (e.g. ai-bots vs ai-bots-block). The health
+	// key is aibots:health:<node>:<middleware> so the monitor and block middlewares in the SAME
+	// process no longer clobber each other's heartbeat (they used to share aibots:health:<node>).
+	Middleware    string `json:"middleware"`
+	// NodeName/Container/Version identify WHICH container on WHICH node published this heartbeat.
+	NodeName      string `json:"nodeName"`
+	Container     string `json:"container"`
+	Version       string `json:"version"`
 	TS            int64  `json:"ts"` // heartbeat publish time (ms); staleness is measured from this
 	Endpoint      string `json:"endpoint"`
 	Mode          string `json:"mode"` // monitor | block
@@ -70,8 +79,13 @@ func (a *aiBots) publishHealth(ctx context.Context) {
 	lastRefresh := a.lastRefreshMs
 	a.refreshMu.Unlock()
 
+	id := instanceinfo.Get()
 	h := nodeHealth{
 		Node:           a.stats.node,
+		Middleware:     a.name,
+		NodeName:       id.NodeName,
+		Container:      id.Container,
+		Version:        id.Version,
 		TS:             time.Now().UnixMilli(),
 		Endpoint:       a.valkeyEndpoint,
 		Mode:           mode,
@@ -89,5 +103,5 @@ func (a *aiBots) publishHealth(ctx context.Context) {
 	}
 	cctx, cancel := context.WithTimeout(ctx, valkeyDialTimeout+valkeyWriteTimeout)
 	defer cancel()
-	_ = a.store.SetHealth(cctx, healthKeyPrefix+a.stats.node, b, healthTTL)
+	_ = a.store.SetHealth(cctx, healthKeyPrefix+a.stats.node+":"+a.name, b, healthTTL)
 }

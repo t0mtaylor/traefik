@@ -355,7 +355,9 @@ func TestEmbeddedList_NonEmpty(t *testing.T) {
 // TestPublishHealth_WritesDecodableHeartbeat is a regression test for the heartbeat that showed
 // the dashboard valkey link as DOWN even while stats flushed fine: publishHealth used
 // boomcodec.Marshal on a Go struct, which boom.Encode rejects ("unsupported type"), so no
-// heartbeat was ever written. It must publish a decodable heartbeat under aibots:health:<node>.
+// heartbeat was ever written. It must publish a decodable heartbeat under the PER-MIDDLEWARE key
+// aibots:health:<node>:<middleware> (the monitor + block middlewares share a node but must NOT
+// clobber one health key) carrying the middleware name + provenance.
 func TestPublishHealth_WritesDecodableHeartbeat(t *testing.T) {
 	fs := &fakeStore{}
 	a, _ := testAI(t, true, 403, sampleRecs)
@@ -368,8 +370,9 @@ func TestPublishHealth_WritesDecodableHeartbeat(t *testing.T) {
 	if fs.healthKey == "" || len(fs.healthVal) == 0 {
 		t.Fatalf("publishHealth wrote no heartbeat (struct-encode regression): key=%q len=%d", fs.healthKey, len(fs.healthVal))
 	}
-	if fs.healthKey != "aibots:health:testnode" {
-		t.Fatalf("health key = %q, want aibots:health:testnode", fs.healthKey)
+	wantKey := "aibots:health:testnode:" + a.name
+	if fs.healthKey != wantKey {
+		t.Fatalf("health key = %q, want %q (per-middleware key so monitor+block don't clobber)", fs.healthKey, wantKey)
 	}
 	v, err := boomcodec.Unmarshal(fs.healthVal)
 	if err != nil {
@@ -384,5 +387,13 @@ func TestPublishHealth_WritesDecodableHeartbeat(t *testing.T) {
 	}
 	if m["mode"] != "monitor" {
 		t.Fatalf("heartbeat mode = %v, want monitor", m["mode"])
+	}
+	// The heartbeat must carry the middleware name so the reader can list monitor AND block
+	// separately, plus the version provenance (version.Version = "dev" in tests).
+	if m["middleware"] != a.name {
+		t.Fatalf("heartbeat middleware = %v, want %q", m["middleware"], a.name)
+	}
+	if m["version"] == nil || m["version"] == "" {
+		t.Fatalf("heartbeat version missing, want provenance")
 	}
 }

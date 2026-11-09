@@ -1,6 +1,7 @@
 import { Badge, Box, Card, Flex, Grid, H2, Text } from '@traefik-labs/faency'
 import { ReactNode, useMemo } from 'react'
 
+import ServedByLine from 'components/ServedByLine'
 import useBoom, { BoomNode, BoomResponse } from 'hooks/use-boom'
 import PageTitle from 'layout/PageTitle'
 
@@ -137,6 +138,14 @@ const NodeTile = ({ name, node }: { name: string; node: BoomNode }) => {
           </Text>
         </Flex>
         <Text css={{ color: '$grayBlue9', fontSize: '$1' }}>{fmt(node.payloads)} payloads</Text>
+        {(node.nodeName || node.container || node.version) && (
+          <Text
+            data-testid="node-provenance"
+            css={{ color: '$grayBlue9', fontSize: '$1', fontFamily: 'monospace', wordBreak: 'break-all', lineHeight: 1.3 }}
+          >
+            {[node.nodeName, node.container, node.version].filter(Boolean).join(' \u00b7 ')}
+          </Text>
+        )}
       </Flex>
     </Card>
   )
@@ -157,6 +166,7 @@ export const BoomView = ({ data }: { data: BoomResponse }) => {
           boomcodec), aggregated swarm-wide from the per-node keys <code>boom:savings:&lt;node&gt;</code> plus this
           instance&apos;s live counters. BOOM encoding never touches the request hot path in a blocking way.
         </Text>
+        <ServedByLine servedBy={data.servedBy} />
       </Flex>
 
       {data.degraded && (

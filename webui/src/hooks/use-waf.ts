@@ -39,6 +39,10 @@ export type WafConnHealth = {
   heartbeatMs?: number
   stale: boolean
   endpoint?: string
+  // Provenance of the container that published this node's heartbeat.
+  nodeName?: string
+  container?: string
+  version?: string
 }
 
 // WafConfig echoes what the middleware is pointed at (never the password).
@@ -95,6 +99,8 @@ export type WafResponse = {
   connection: Record<string, WafConnHealth>
   connectionAgg: WafConnHealth
   worker: WafWorker
+  // The container/node/version that answered this request.
+  servedBy?: API.ServedBy
 }
 
 // Poll interval for the live WAF view.

@@ -1,10 +1,12 @@
 import { Badge, Box, Card, Flex, Grid, H2, Text, Tooltip } from '@traefik-labs/faency'
 import { ReactNode, useMemo } from 'react'
 
+import ServedByLine from 'components/ServedByLine'
 import useAibots, {
   AibotsCategory,
   AibotsConfig,
   AibotsConnHealth,
+  AibotsMiddleware,
   AibotsNode,
   AibotsReferral,
   AibotsResponse,
@@ -148,6 +150,7 @@ const NodeTile = ({ name, node, conn }: { name: string; node: AibotsNode; conn?:
           <Metric key={c.key} label={c.label} value={nodeValue(node, c.key)} desc={c.desc} tone={c.tone} />
         ))}
       </Grid>
+      <Provenance nodeName={conn?.nodeName} container={conn?.container} version={conn?.version} />
       <Text css={{ color: '$grayBlue9', fontSize: '$1' }}>counters refreshed: {ago(node.lastRefresh)}</Text>
     </Flex>
   </Card>
@@ -281,6 +284,68 @@ const ConnectionPanel = ({ agg }: { agg?: AibotsConnHealth }) => {
   )
 }
 
+// Provenance renders a node's container identity: nodeName · container · version.
+const Provenance = ({ nodeName, container, version }: { nodeName?: string; container?: string; version?: string }) => {
+  const parts = [nodeName, container, version].filter(Boolean)
+  if (parts.length === 0) return null
+  return (
+    <Text
+      data-testid="node-provenance"
+      css={{ color: '$grayBlue9', fontSize: '$1', fontFamily: 'monospace', wordBreak: 'break-all', lineHeight: 1.3 }}
+    >
+      {parts.join(' \u00b7 ')}
+    </Text>
+  )
+}
+
+const mwModeStyle = (mode: string): { variant?: 'red' | 'orange'; label: string } =>
+  mode === 'block'
+    ? { variant: 'red', label: 'BLOCK' }
+    : mode === 'monitor'
+      ? { variant: 'orange', label: 'MONITOR' }
+      : { variant: undefined, label: (mode || 'unknown').toUpperCase() }
+
+// MiddlewaresPanel lists EVERY aibots middleware (monitor AND block) with its own live mode +
+// provenance. Previously the monitor and block middlewares shared one health key and the view was
+// "stuck on monitor"; now each is tracked independently.
+const MiddlewaresPanel = ({ middlewares }: { middlewares?: AibotsMiddleware[] }) => {
+  if (!middlewares || middlewares.length === 0) return null
+  return (
+    <Flex direction="column" gap={2} data-testid="aibots-middlewares">
+      <H2 css={{ fontSize: '$5', color: '$headingDefault' }}>Middlewares</H2>
+      <Text css={{ color: '$grayBlue9', fontSize: '$2' }}>
+        Every aibots middleware on this instance with its live mode. The monitor and block middlewares are tracked
+        separately (each publishes its own heartbeat), so both are shown here with their real mode.
+      </Text>
+      <Grid css={{ gridTemplateColumns: autoGrid(260), gap: '$3' }}>
+        {middlewares.map((mw, i) => {
+          const st = mwModeStyle(mw.mode)
+          return (
+            <Card key={`${mw.node}-${mw.middleware}-${i}`} css={{ p: '$3', minWidth: 0 }} data-testid={`aibots-mw-${mw.middleware}`}>
+              <Flex direction="column" gap={2} css={{ minWidth: 0 }}>
+                <Flex align="center" justify="between" css={{ gap: '$2' }}>
+                  <Text css={{ fontFamily: 'monospace', fontWeight: '$semiBold', color: '$hiContrast', wordBreak: 'break-all' }}>
+                    {mw.middleware || '\u2014'}
+                  </Text>
+                  <Badge variant={st.variant}>{st.label}</Badge>
+                </Flex>
+                <Flex align="center" css={{ gap: '$2', flexWrap: 'wrap' }}>
+                  <StatusDot state={mw.state} />
+                  <Text css={{ color: '$grayBlue9', fontSize: '$1' }}>
+                    {mw.state}
+                    {mw.heartbeatMs ? ` \u00b7 ${ago(mw.heartbeatMs)}` : ''}
+                  </Text>
+                </Flex>
+                <Provenance nodeName={mw.nodeName} container={mw.container} version={mw.version} />
+              </Flex>
+            </Card>
+          )
+        })}
+      </Grid>
+    </Flex>
+  )
+}
+
 export const AIBotsView = ({ data }: { data: AibotsResponse }) => {
   const nodeNames = useMemo(() => Object.keys(data.nodes || {}).sort(), [data.nodes])
 
@@ -292,6 +357,7 @@ export const AIBotsView = ({ data }: { data: AibotsResponse }) => {
           {data.middleware && <Text css={{ color: '$grayBlue9', fontSize: '$2', fontFamily: 'monospace' }}>{data.middleware}</Text>}
         </Flex>
         <ModeBanner mode={data.mode} />
+        <ServedByLine servedBy={data.servedBy} />
         <Text css={{ color: '$grayBlue9', fontSize: '$2', lineHeight: 1.5 }} data-testid="aibots-advisory">
           This is an <strong>advisory</strong> signal: a User-Agent is trivially spoofable, so the counts show declared
           AI-bot traffic, not a security guarantee. Monitor mode never blocks.
@@ -316,6 +382,8 @@ export const AIBotsView = ({ data }: { data: AibotsResponse }) => {
           <ConfigPanel config={data.config} agg={data.connectionAgg} />
         </Grid>
       </Flex>
+
+      <MiddlewaresPanel middlewares={data.middlewares} />
 
       <Flex direction="column" gap={2}>
         <H2 css={{ fontSize: '$5', color: '$headingDefault' }}>Totals (swarm-wide)</H2>

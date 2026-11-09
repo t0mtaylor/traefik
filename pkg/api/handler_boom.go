@@ -10,6 +10,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/rs/zerolog/log"
 	"github.com/traefik/traefik/v3/pkg/boomcodec"
+	"github.com/traefik/traefik/v3/pkg/instanceinfo"
 	"github.com/traefik/traefik/v3/pkg/config/dynamic"
 )
 
@@ -32,6 +33,9 @@ type boomSavingsWire struct {
 	JSONBytes uint64 `json:"jsonBytes"`
 	BoomBytes uint64 `json:"boomBytes"`
 	Payloads  uint64 `json:"payloads"`
+	NodeName  string `json:"nodeName,omitempty"`
+	Container string `json:"container,omitempty"`
+	Version   string `json:"version,omitempty"`
 }
 
 // boomNode is one node's savings in the /api/boom response.
@@ -40,6 +44,10 @@ type boomNode struct {
 	BoomBytes  uint64 `json:"boomBytes"`
 	SavedBytes int64  `json:"savedBytes"`
 	Payloads   uint64 `json:"payloads"`
+	// Provenance of the container that published this node's savings.
+	NodeName  string `json:"nodeName,omitempty"`
+	Container string `json:"container,omitempty"`
+	Version   string `json:"version,omitempty"`
 }
 
 // BOOMResponse is the /api/boom payload.
@@ -56,6 +64,8 @@ type BOOMResponse struct {
 	SavedPct   float64              `json:"savedPct"`
 	Payloads   uint64               `json:"payloads"`
 	Nodes      map[string]*boomNode `json:"nodes"`
+	// ServedBy identifies the container/node/version that answered THIS request.
+	ServedBy instanceinfo.ServedBy `json:"servedBy"`
 }
 
 // boomReader is the minimal read-only valkey surface /api/boom needs (an interface so the test
@@ -89,9 +99,11 @@ func (h *Handler) getBOOM(rw http.ResponseWriter, request *http.Request) {
 	// Local process counters are always available (no valkey needed).
 	localJSON, localBoom, localPayloads := boomcodec.Savings()
 
+	id := instanceinfo.Get()
 	resp := BOOMResponse{
 		Timestamp: time.Now().UnixMilli(),
 		Nodes:     map[string]*boomNode{},
+		ServedBy:  id,
 	}
 
 	reader := h.boomResolveReader(conn)
@@ -117,6 +129,9 @@ func (h *Handler) getBOOM(rw http.ResponseWriter, request *http.Request) {
 			BoomBytes:  localBoom,
 			SavedBytes: int64(localJSON) - int64(localBoom),
 			Payloads:   localPayloads,
+			NodeName:   id.NodeName,
+			Container:  id.Container,
+			Version:    id.Version,
 		}
 	}
 
@@ -300,6 +315,9 @@ func (r *valkeyBoomReader) Savings(ctx context.Context, prefix string) (map[stri
 			BoomBytes:  w.BoomBytes,
 			SavedBytes: int64(w.JSONBytes) - int64(w.BoomBytes),
 			Payloads:   w.Payloads,
+			NodeName:   w.NodeName,
+			Container:  w.Container,
+			Version:    w.Version,
 		}
 	}
 	return out, nil

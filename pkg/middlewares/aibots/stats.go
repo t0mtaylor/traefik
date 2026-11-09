@@ -2,8 +2,9 @@ package aibots
 
 import (
 	"context"
-	"os"
 	"sync/atomic"
+
+	"github.com/traefik/traefik/v3/pkg/instanceinfo"
 	"time"
 )
 
@@ -64,11 +65,10 @@ func newStatsCollector(store Store, prefix, node string) *statsCollector {
 		prefix = defaultStatsPrefix
 	}
 	if node == "" {
-		if n := os.Getenv("AIBOTS_NODE"); n != "" {
-			node = n
-		} else {
-			node, _ = os.Hostname()
-		}
+		// TRAEFIK_NODE_NAME -> WAF_NODE -> AIBOTS_NODE -> BOOM_NODE -> hostname. This makes the
+		// per-node key namespace line up with mx01/mx02/mx03 when the node env is wired, and keeps
+		// honouring AIBOTS_NODE for back-compat.
+		node = instanceinfo.NodeName()
 	}
 	if node == "" {
 		node = "unknown"

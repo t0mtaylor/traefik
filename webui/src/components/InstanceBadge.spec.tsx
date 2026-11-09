@@ -6,6 +6,27 @@ import { VersionContext } from 'contexts/version'
 import { renderWithProviders } from 'utils/test'
 
 describe('<InstanceBadge />', () => {
+  it('shows served-by provenance (node/container/version) when present', () => {
+    renderWithProviders(
+      <VersionContext.Provider
+        value={{
+          showHubButton: false,
+          version: '',
+          dashboardName: 'ext-traefik',
+          servedBy: { node: 'mx01', nodeName: 'mx01', tier: 'ext', container: 'c0ffee123456', version: 'v3.7.17' },
+        }}
+      >
+        <InstanceBadge />
+      </VersionContext.Provider>,
+    )
+    const badge = screen.getByTestId('instance-badge')
+    expect(badge).toHaveAttribute('aria-label', expect.stringContaining('served by'))
+    const subline = screen.getByTestId('instance-servedby')
+    expect(subline).toHaveTextContent('mx01')
+    expect(subline).toHaveTextContent('c0ffee123456')
+    expect(subline).toHaveTextContent('v3.7.17')
+  })
+
   it('renders nothing when dashboardName is empty', () => {
     renderWithProviders(
       <VersionContext.Provider value={{ showHubButton: false, version: '', dashboardName: '' }}>

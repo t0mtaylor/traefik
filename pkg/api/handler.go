@@ -13,6 +13,7 @@ import (
 	"github.com/traefik/traefik/v3/pkg/config/runtime"
 	"github.com/traefik/traefik/v3/pkg/config/static"
 	"github.com/traefik/traefik/v3/pkg/tls"
+	"github.com/traefik/traefik/v3/pkg/instanceinfo"
 	"github.com/traefik/traefik/v3/pkg/version"
 )
 
@@ -159,6 +160,8 @@ func (h *Handler) createRouter() *mux.Router {
 	// TTDF blocker read-only dashboard endpoint (fork-only). Inherits the API router auth + host.
 	apiRouter.Methods(http.MethodGet).Path("/api/ttdf").HandlerFunc(h.getTTDF)
 
+	// Identify which container/node/version answers /api/version (dashboard provenance).
+	version.ServedBy = instanceinfo.Get()
 	version.Handler{}.Append(apiRouter)
 
 	return router

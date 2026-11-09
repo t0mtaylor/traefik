@@ -137,7 +137,7 @@ export const SideNav = ({
   isResponsive?: boolean
 }) => {
   const windowSize = useWindowSize()
-  const { version, dashboardName } = useContext(VersionContext)
+  const { version, dashboardName, servedBy } = useContext(VersionContext)
 
   const { http, tcp, udp, certificates } = useTotals()
 
@@ -254,7 +254,7 @@ export const SideNav = ({
             <TooltipText text={version} css={{ maxWidth: 50, fontWeight: '$semiBold' }} isTruncated />
           )}
         </Flex>
-        {!isSmallAndResponsive && !!dashboardName && (
+        {!isSmallAndResponsive && (!!dashboardName || !!servedBy) && (
           <Flex data-testid="instance-badge-below" css={{ pl: '$3', mb: '$4' }}>
             <InstanceBadge />
           </Flex>

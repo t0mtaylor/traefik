@@ -24,7 +24,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -32,6 +31,7 @@ import (
 	"github.com/rs/zerolog/log"
 	boom "github.com/t0mtaylor/boom-format-go"
 	"github.com/traefik/traefik/v3/pkg/boomcodec"
+	"github.com/traefik/traefik/v3/pkg/instanceinfo"
 	"github.com/traefik/traefik/v3/pkg/config/dynamic"
 )
 
@@ -98,16 +98,15 @@ func New(ctx context.Context, next http.Handler, config dynamic.BoomHTTP, name s
 	return m, nil
 }
 
-// resolveNode picks the node id: explicit config, then env BOOM_NODE, then hostname.
+// resolveNode picks the node id: explicit config wins, else the shared resolver
+// (TRAEFIK_NODE_NAME -> WAF_NODE -> AIBOTS_NODE -> BOOM_NODE -> hostname), so BOOM per-node keys
+// line up with mx01/mx02/mx03 alongside WAF/AIBots once the node env is wired.
 func resolveNode(configured string) string {
 	if configured != "" {
 		return configured
 	}
-	if n := os.Getenv("BOOM_NODE"); n != "" {
+	if n := instanceinfo.NodeName(); n != "" {
 		return n
-	}
-	if h, err := os.Hostname(); err == nil && h != "" {
-		return h
 	}
 	return "unknown"
 }
@@ -169,11 +168,19 @@ type savingsWire struct {
 	JSONBytes uint64 `json:"jsonBytes"`
 	BoomBytes uint64 `json:"boomBytes"`
 	Payloads  uint64 `json:"payloads"`
+	// Provenance of the container that published this node's savings.
+	NodeName  string `json:"nodeName,omitempty"`
+	Container string `json:"container,omitempty"`
+	Version   string `json:"version,omitempty"`
 }
 
 func (m *boomHTTP) publishSavings(ctx context.Context) {
 	jb, bb, pp := boomcodec.Savings()
-	b, err := json.Marshal(savingsWire{JSONBytes: jb, BoomBytes: bb, Payloads: pp})
+	id := instanceinfo.Get()
+	b, err := json.Marshal(savingsWire{
+		JSONBytes: jb, BoomBytes: bb, Payloads: pp,
+		NodeName: id.NodeName, Container: id.Container, Version: id.Version,
+	})
 	if err != nil {
 		return
 	}

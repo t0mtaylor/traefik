@@ -13,6 +13,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/rs/zerolog/log"
 	"github.com/traefik/traefik/v3/pkg/boomcodec"
+	"github.com/traefik/traefik/v3/pkg/instanceinfo"
 	"github.com/traefik/traefik/v3/pkg/config/dynamic"
 )
 
@@ -179,6 +180,10 @@ type wafConnHealth struct {
 	HeartbeatMs      int64  `json:"heartbeatMs,omitempty"` // when this node last published health
 	Stale            bool   `json:"stale"`                 // heartbeat older than the stale threshold
 	Endpoint         string `json:"endpoint,omitempty"`
+	// Provenance of the container that published this node's heartbeat.
+	NodeName  string `json:"nodeName,omitempty"`
+	Container string `json:"container,omitempty"`
+	Version   string `json:"version,omitempty"`
 }
 
 // wafWorkerInfo summarises the waf-worker fleet from its heartbeats + the stream consumer group.
@@ -234,6 +239,8 @@ type WAFResponse struct {
 	ConnectionAgg wafConnHealth             `json:"connectionAgg"`
 	// Worker summarises the waf-worker fleet.
 	Worker wafWorkerInfo `json:"worker"`
+	// ServedBy identifies the container/node/version that answered THIS request.
+	ServedBy instanceinfo.ServedBy `json:"servedBy"`
 }
 
 // getWAF serves GET /api/waf. Read-only, auth-gated (inherits the API router middleware),
@@ -261,6 +268,7 @@ func (h *Handler) getWAF(rw http.ResponseWriter, request *http.Request) {
 		Queue:      wafQueueInfo{Stream: conn.streamKey, Group: conn.group},
 		Lists:      wafListsInfo{BlocklistKeys: conn.blocklistKeys, WhitelistKeys: conn.whitelistKeys},
 		Modsec:     wafModsecInfo{Available: false},
+		ServedBy:   instanceinfo.Get(),
 	}
 	if resp.Mode == "" {
 		resp.Mode = "unknown"
@@ -386,6 +394,9 @@ func (h *Handler) applyHealth(resp *WAFResponse, conn wafConn, health map[string
 			HeartbeatMs:      nh.TS,
 			Stale:            stale,
 			Endpoint:         nh.Endpoint,
+			NodeName:         nh.NodeName,
+			Container:        nh.Container,
+			Version:          nh.Version,
 		}
 		if n := resp.Nodes[node]; n != nil {
 			ch.Dropped = n.Dropped
@@ -473,6 +484,9 @@ func (h *Handler) applyHealth(resp *WAFResponse, conn wafConn, health map[string
 // the middleware package).
 type nodeHealthWire struct {
 	Node             string `json:"node"`
+	NodeName         string `json:"nodeName"`
+	Container        string `json:"container"`
+	Version          string `json:"version"`
 	TS               int64  `json:"ts"`
 	Endpoint         string `json:"endpoint"`
 	BreakerState     string `json:"breakerState"`

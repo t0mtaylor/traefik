@@ -9,6 +9,10 @@ export type BoomNode = {
   boomBytes: number
   savedBytes: number
   payloads: number
+  // Provenance of the container that published this node's savings.
+  nodeName?: string
+  container?: string
+  version?: string
 }
 
 export type BoomResponse = {
@@ -22,6 +26,8 @@ export type BoomResponse = {
   savedPct: number
   payloads: number
   nodes: Record<string, BoomNode>
+  // The container/node/version that answered this request.
+  servedBy?: API.ServedBy
 }
 
 // Poll interval for the live BOOM view.

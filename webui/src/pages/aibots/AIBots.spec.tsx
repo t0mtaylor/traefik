@@ -25,7 +25,7 @@ const sample: AibotsResponse = {
     mx02: { monitored: 50, matched: 50, blocked: 0, scoped: 10, listSize: 203, lastRefresh: Date.now() - 20000 },
   },
   connection: {
-    mx01: { state: 'connected', stale: false, heartbeatMs: Date.now() - 1000, refreshSource: 'embedded' },
+    mx01: { state: 'connected', stale: false, heartbeatMs: Date.now() - 1000, refreshSource: 'embedded', nodeName: 'mx01', container: 'c0ffee123456', version: 'v3.7.17' },
     mx02: { state: 'connected', stale: false, heartbeatMs: Date.now() - 1000, refreshSource: 'embedded' },
   },
   connectionAgg: { state: 'connected', stale: false, heartbeatMs: Date.now() - 1000, refreshSource: 'embedded' },
@@ -37,11 +37,25 @@ const sample: AibotsResponse = {
     listURL: 'https://raw.githubusercontent.com/ai-robots-txt/ai.robots.txt/main/robots.json',
     refreshIntervalMs: 86400000,
   },
+  middlewares: [
+    { middleware: 'ai-bots', node: 'mx01', nodeName: 'mx01', container: 'c0ffee123456', version: 'v3.7.17', mode: 'monitor', state: 'connected', heartbeatMs: Date.now() - 1000, stale: false },
+    { middleware: 'ai-bots-block', node: 'mx01', nodeName: 'mx01', container: 'c0ffee123456', version: 'v3.7.17', mode: 'block', state: 'connected', heartbeatMs: Date.now() - 1000, stale: false },
+  ],
+  servedBy: { node: 'mx01', nodeName: 'mx01', tier: 'ext', container: 'c0ffee123456', version: 'v3.7.17' },
 }
 
 afterEach(() => vi.clearAllMocks())
 
 describe('<AIBots />', () => {
+  it('shows served-by provenance and BOTH the monitor and block middleware rows', () => {
+    vi.mocked(useAibots).mockReturnValue({ data: sample, error: undefined, isLoading: false })
+    const { getByTestId } = renderWithProviders(<AIBots />)
+    expect(getByTestId('served-by')).toHaveTextContent('mx01')
+    expect(getByTestId('aibots-middlewares')).toBeInTheDocument()
+    expect(getByTestId('aibots-mw-ai-bots')).toHaveTextContent('MONITOR')
+    expect(getByTestId('aibots-mw-ai-bots-block')).toHaveTextContent('BLOCK')
+  })
+
   it('renders the per-node tiles, by-category table and referrals', () => {
     vi.mocked(useAibots).mockReturnValue({ data: sample, error: undefined, isLoading: false })
     const { getByTestId, getByText } = renderWithProviders(<AIBots />)

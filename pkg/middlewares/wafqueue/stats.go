@@ -2,9 +2,10 @@ package wafqueue
 
 import (
 	"context"
-	"os"
 	"sync/atomic"
 	"time"
+
+	"github.com/traefik/traefik/v3/pkg/instanceinfo"
 )
 
 // defaultStatsPrefix mirrors dynamic.WafQueueDefaultStatsPrefix; duplicated as a local const to
@@ -70,11 +71,10 @@ func newStatsCollector(store Store, prefix, node string) *statsCollector {
 		prefix = defaultStatsPrefix
 	}
 	if node == "" {
-		if n := os.Getenv("WAF_NODE"); n != "" {
-			node = n
-		} else {
-			node, _ = os.Hostname()
-		}
+		// TRAEFIK_NODE_NAME -> WAF_NODE -> AIBOTS_NODE -> BOOM_NODE -> hostname. WAF_NODE is still
+		// honoured (the ext stack already sets it to {{.Node.Hostname}}); TRAEFIK_NODE_NAME lets the
+		// int stack name its nodes too.
+		node = instanceinfo.NodeName()
 	}
 	if node == "" {
 		node = "unknown"

@@ -34,6 +34,25 @@ export type AibotsConnHealth = {
   refreshSource?: string
   lastError?: string
   lastErrorMs?: number
+  // Provenance of the container that published this node's heartbeat.
+  nodeName?: string
+  container?: string
+  version?: string
+}
+
+// AibotsMiddleware is one aibots middleware heartbeat. The monitor and block middlewares run in
+// the SAME process but publish to distinct health keys, so each appears here with its OWN mode
+// (fixing the old "stuck on monitor" collapse).
+export type AibotsMiddleware = {
+  middleware: string
+  node: string
+  nodeName?: string
+  container?: string
+  version?: string
+  mode: string // 'monitor' | 'block'
+  state: string
+  heartbeatMs?: number
+  stale: boolean
 }
 
 export type AibotsConfig = {
@@ -60,6 +79,10 @@ export type AibotsResponse = {
   connection: Record<string, AibotsConnHealth>
   connectionAgg: AibotsConnHealth
   config: AibotsConfig
+  // Every aibots middleware (monitor AND block) with its own mode + provenance.
+  middlewares?: AibotsMiddleware[]
+  // The container/node/version that answered this request.
+  servedBy?: API.ServedBy
 }
 
 // Poll interval for the live AI bots view.

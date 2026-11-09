@@ -67,6 +67,9 @@ const sample: WafResponse = {
       dropped: 0,
       heartbeatMs: Date.now() - 1000,
       stale: false,
+      nodeName: 'mx01',
+      container: 'c0ffee123456',
+      version: 'v3.7.17',
     },
   },
   connectionAgg: {
@@ -89,11 +92,20 @@ const sample: WafResponse = {
     processed1h: 1200,
     processed24h: 28000,
   },
+  servedBy: { node: 'mx01', nodeName: 'mx01', tier: 'ext', container: 'c0ffee123456', version: 'v3.7.17' },
 }
 
 afterEach(() => vi.clearAllMocks())
 
 describe('<Waf />', () => {
+  it('shows served-by provenance and per-node container identity', () => {
+    vi.mocked(useWaf).mockReturnValue({ data: sample, error: undefined, isLoading: false })
+    const { getByTestId } = renderWithProviders(<Waf />)
+    expect(getByTestId('served-by')).toHaveTextContent('mx01')
+    expect(getByTestId('served-by')).toHaveTextContent('v3.7.17')
+    expect(getByTestId('waf-node-mx01')).toHaveTextContent('c0ffee123456')
+  })
+
   it('renders the per-node tile, summary tiles and recent bans', () => {
     vi.mocked(useWaf).mockReturnValue({ data: sample, error: undefined, isLoading: false })
 

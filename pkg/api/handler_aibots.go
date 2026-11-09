@@ -13,6 +13,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/rs/zerolog/log"
 	"github.com/traefik/traefik/v3/pkg/boomcodec"
+	"github.com/traefik/traefik/v3/pkg/instanceinfo"
 	"github.com/traefik/traefik/v3/pkg/config/dynamic"
 )
 
@@ -76,6 +77,26 @@ type aibotsConnHealth struct {
 	RefreshSource string `json:"refreshSource,omitempty"`
 	LastError     string `json:"lastError,omitempty"`
 	LastErrorMs   int64  `json:"lastErrorMs,omitempty"`
+	// Provenance of the container that published this node's heartbeat.
+	NodeName  string `json:"nodeName,omitempty"`
+	Container string `json:"container,omitempty"`
+	Version   string `json:"version,omitempty"`
+}
+
+// aibotsMiddleware is one aibots middleware heartbeat: the monitor middleware and the block
+// middleware run in the SAME traefik process but now publish to DISTINCT health keys
+// (aibots:health:<node>:<middleware>), so each appears here with its OWN mode — fixing the old
+// "stuck on monitor" bug where they clobbered one shared key.
+type aibotsMiddleware struct {
+	Middleware  string `json:"middleware"`
+	Node        string `json:"node"`
+	NodeName    string `json:"nodeName,omitempty"`
+	Container   string `json:"container,omitempty"`
+	Version     string `json:"version,omitempty"`
+	Mode        string `json:"mode"` // monitor | block
+	State       string `json:"state"`
+	HeartbeatMs int64  `json:"heartbeatMs,omitempty"`
+	Stale       bool   `json:"stale"`
 }
 
 type aibotsConfigInfo struct {
@@ -105,6 +126,11 @@ type AIBotsResponse struct {
 	Connection    map[string]*aibotsConnHealth `json:"connection"`
 	ConnectionAgg aibotsConnHealth             `json:"connectionAgg"`
 	Config        aibotsConfigInfo             `json:"config"`
+	// Middlewares lists EVERY aibots middleware heartbeat (monitor AND block) with its own mode
+	// and provenance. The top-level Mode is kept for back-compat but can only carry one value.
+	Middlewares []aibotsMiddleware `json:"middlewares"`
+	// ServedBy identifies the container/node/version that answered THIS request.
+	ServedBy instanceinfo.ServedBy `json:"servedBy"`
 }
 
 // aibotsReader is the minimal read-only valkey surface /api/aibots needs (an interface so the
@@ -147,7 +173,9 @@ func (h *Handler) getAIBots(rw http.ResponseWriter, request *http.Request) {
 		Connection:    map[string]*aibotsConnHealth{},
 		ByCategory:    []aibotsCategory{},
 		Referrals:     []aibotsReferral{},
+		Middlewares:   []aibotsMiddleware{},
 		ConnectionAgg: aibotsConnHealth{State: "down"},
+		ServedBy:      instanceinfo.Get(),
 	}
 	if resp.Mode == "" {
 		resp.Mode = "unknown"
@@ -261,24 +289,89 @@ func (h *Handler) applyAIBotsHealth(resp *AIBotsResponse, health map[string][]by
 		if !ok {
 			continue
 		}
+		// The key is aibots:health:<node>[:<middleware>]. Prefer the authoritative fields in the
+		// blob, falling back to parsing the key for an old-format heartbeat (no middleware/name).
+		keyRest := strings.TrimPrefix(key, aibotsHealthPrefix)
 		node := asString(m["node"])
-		if node == "" {
-			node = strings.TrimPrefix(key, aibotsHealthPrefix)
+		mwName := asString(m["middleware"])
+		if node == "" || mwName == "" {
+			if i := strings.Index(keyRest, ":"); i >= 0 {
+				if node == "" {
+					node = keyRest[:i]
+				}
+				if mwName == "" {
+					mwName = keyRest[i+1:]
+				}
+			} else if node == "" {
+				node = keyRest
+			}
 		}
 		ts := asInt64(m["ts"])
 		stale := ts == 0 || nowMs-ts > aibotsHealthStaleAfterMs
 		lastErr := asString(m["lastError"])
 		lastErrMs := asInt64(m["lastErrorMs"])
-		ch := &aibotsConnHealth{
-			State:         aibotsConnState(stale, lastErr, lastErrMs, nowMs),
-			HeartbeatMs:   ts,
-			Stale:         stale,
-			Endpoint:      asString(m["endpoint"]),
-			RefreshSource: asString(m["refreshSource"]),
-			LastError:     lastErr,
-			LastErrorMs:   lastErrMs,
+		state := aibotsConnState(stale, lastErr, lastErrMs, nowMs)
+		nodeName := asString(m["nodeName"])
+		container := asString(m["container"])
+		ver := asString(m["version"])
+		mode := asString(m["mode"])
+
+		// Per-middleware record: monitor AND block each listed with their OWN mode.
+		resp.Middlewares = append(resp.Middlewares, aibotsMiddleware{
+			Middleware:  mwName,
+			Node:        node,
+			NodeName:    nodeName,
+			Container:   container,
+			Version:     ver,
+			Mode:        mode,
+			State:       state,
+			HeartbeatMs: ts,
+			Stale:       stale,
+		})
+
+		// Per-node connection: several middlewares share one node, so merge to the WORST state and
+		// carry the node's provenance + freshest heartbeat.
+		ch := resp.Connection[node]
+		if ch == nil {
+			resp.Connection[node] = &aibotsConnHealth{
+				State:         state,
+				HeartbeatMs:   ts,
+				Stale:         stale,
+				Endpoint:      asString(m["endpoint"]),
+				RefreshSource: asString(m["refreshSource"]),
+				LastError:     lastErr,
+				LastErrorMs:   lastErrMs,
+				NodeName:      nodeName,
+				Container:     container,
+				Version:       ver,
+			}
+		} else {
+			if aibotsStateRank(state) > aibotsStateRank(ch.State) {
+				ch.State = state
+				ch.LastError = lastErr
+				ch.LastErrorMs = lastErrMs
+			}
+			if ts > ch.HeartbeatMs {
+				ch.HeartbeatMs = ts
+				ch.Stale = stale
+			}
+			if ch.Endpoint == "" {
+				ch.Endpoint = asString(m["endpoint"])
+			}
+			if ch.RefreshSource == "" {
+				ch.RefreshSource = asString(m["refreshSource"])
+			}
+			if ch.NodeName == "" {
+				ch.NodeName = nodeName
+			}
+			if ch.Container == "" {
+				ch.Container = container
+			}
+			if ch.Version == "" {
+				ch.Version = ver
+			}
 		}
-		resp.Connection[node] = ch
+
 		// A heartbeat is authoritative for the live mode/list of the node that wrote it.
 		if ls := asInt64(m["listSize"]); ls > resp.List.Size {
 			resp.List.Size = ls
@@ -287,6 +380,12 @@ func (h *Handler) applyAIBotsHealth(resp *AIBotsResponse, health map[string][]by
 			resp.List.LastRefresh = lr
 		}
 	}
+	sort.Slice(resp.Middlewares, func(i, j int) bool {
+		if resp.Middlewares[i].Node != resp.Middlewares[j].Node {
+			return resp.Middlewares[i].Node < resp.Middlewares[j].Node
+		}
+		return resp.Middlewares[i].Middleware < resp.Middlewares[j].Middleware
+	})
 
 	// Aggregate: worst state wins (down > degraded > connected).
 	agg := aibotsConnHealth{State: "connected"}

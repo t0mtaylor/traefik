@@ -205,6 +205,66 @@ func TestGetAIBots_BoomcodecHeartbeatRoundTrip(t *testing.T) {
 	assert.Equal(t, "degraded", out.ConnectionAgg.State)
 }
 
+// TestGetAIBots_PerMiddlewareModesAndServedBy proves the "stuck on monitor" fix: the monitor and
+// block middlewares run in the SAME process but publish to DISTINCT per-middleware health keys
+// (aibots:health:<node>:<middleware>), so /api/aibots lists BOTH with their own mode. It also
+// asserts the additive servedBy provenance envelope is present.
+func TestGetAIBots_PerMiddlewareModesAndServedBy(t *testing.T) {
+	now := time.Now().UnixMilli()
+	mon, err := boomcodec.Marshal(map[string]any{
+		"node": "mx01", "middleware": "ai-bots", "mode": "monitor", "ts": now,
+		"nodeName": "mx01", "container": "abc123def456", "version": "v3.7.17",
+		"endpoint": "ttdf-valkey-master:6379",
+	})
+	require.NoError(t, err)
+	blk, err := boomcodec.Marshal(map[string]any{
+		"node": "mx01", "middleware": "ai-bots-block", "mode": "block", "ts": now,
+		"nodeName": "mx01", "container": "abc123def456", "version": "v3.7.17",
+		"endpoint": "ttdf-valkey-master:6379",
+	})
+	require.NoError(t, err)
+
+	reader := &mockAIBotsReader{
+		nodes: map[string]*aibotsNode{
+			"mx01": {Matched: 5, Cat: map[string]int64{}, BlockCat: map[string]int64{}, HP: map[string]int64{}, Referral: map[string]int64{}},
+		},
+		health: map[string][]byte{
+			"aibots:health:mx01:ai-bots":       mon,
+			"aibots:health:mx01:ai-bots-block": blk,
+		},
+	}
+	h := aibotsTestHandler(t, reader, "ttdf-valkey-master:6379", true)
+	server := httptest.NewServer(h.createRouter())
+	defer server.Close()
+
+	resp, err := http.Get(server.URL + "/api/aibots")
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	var out AIBotsResponse
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&out))
+
+	// BOTH middlewares appear, each with its own mode (not a single collapsed mode).
+	modes := map[string]string{}
+	for _, mw := range out.Middlewares {
+		modes[mw.Middleware] = mw.Mode
+		assert.Equal(t, "mx01", mw.NodeName)
+		assert.Equal(t, "abc123def456", mw.Container)
+		assert.Equal(t, "v3.7.17", mw.Version)
+	}
+	assert.Equal(t, "monitor", modes["ai-bots"], "monitor middleware must report monitor")
+	assert.Equal(t, "block", modes["ai-bots-block"], "block middleware must report block (regression: was stuck on monitor)")
+
+	// Per-node connection carries the node provenance.
+	require.Contains(t, out.Connection, "mx01")
+	assert.Equal(t, "mx01", out.Connection["mx01"].NodeName)
+	assert.Equal(t, "abc123def456", out.Connection["mx01"].Container)
+	assert.Equal(t, "v3.7.17", out.Connection["mx01"].Version)
+
+	// servedBy identifies the container that answered THIS request (additive envelope).
+	assert.NotEmpty(t, out.ServedBy.Container)
+	assert.NotEmpty(t, out.ServedBy.NodeName)
+}
+
 func TestGetAIBots_StaleHeartbeatIsDown(t *testing.T) {
 	old := time.Now().UnixMilli() - 120000
 	hb, _ := boomcodec.Marshal(map[string]any{"node": "mx01", "ts": old, "mode": "monitor"})
