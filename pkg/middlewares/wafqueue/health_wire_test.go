@@ -3,7 +3,7 @@ package wafqueue
 import (
 	"testing"
 
-	boomfmt "github.com/t0mtaylor/boom-format/plugins/go/boom"
+	boomfmt "github.com/t0mtaylor/boom-format-go"
 	"github.com/traefik/traefik/v3/pkg/boomcodec"
 )
 

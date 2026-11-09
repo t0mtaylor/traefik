@@ -10,7 +10,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	boomfmt "github.com/t0mtaylor/boom-format/plugins/go/boom"
+	boomfmt "github.com/t0mtaylor/boom-format-go"
 	"github.com/traefik/traefik/v3/pkg/boomcodec"
 )
 

@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"testing"
 
-	boom "github.com/t0mtaylor/boom-format/plugins/go/boom"
+	boom "github.com/t0mtaylor/boom-format-go"
 	"github.com/traefik/traefik/v3/pkg/boomcodec"
 	"github.com/traefik/traefik/v3/pkg/config/dynamic"
 )

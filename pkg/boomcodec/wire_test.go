@@ -3,7 +3,7 @@ package boomcodec
 import (
 	"testing"
 
-	boom "github.com/t0mtaylor/boom-format/plugins/go/boom"
+	boom "github.com/t0mtaylor/boom-format-go"
 )
 
 func TestWireEnabledFlag(t *testing.T) {

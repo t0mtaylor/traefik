@@ -1,5 +1,5 @@
 // Package boomcodec is the BOOM foundation codec for the fork: a tiny, dependency-light
-// wrapper around the pure-Go boom-format library (github.com/t0mtaylor/boom-format/plugins/go)
+// wrapper around the pure-Go boom-format library (github.com/t0mtaylor/boom-format-go)
 // that other fork planes code against.
 //
 // It is deliberately a stable, minimal API — Marshal / Unmarshal / Savings — because other
@@ -23,7 +23,7 @@ import (
 	"strings"
 	"sync/atomic"
 
-	boom "github.com/t0mtaylor/boom-format/plugins/go/boom"
+	boom "github.com/t0mtaylor/boom-format-go"
 )
 
 // Process-global savings counters. Atomics so any plane can read/add lock-free.
