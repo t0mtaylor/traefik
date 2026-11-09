@@ -356,3 +356,51 @@ func TestGetAIBots_ReadOnlyRejectsMutatingMethods(t *testing.T) {
 		assert.Equal(t, http.StatusMethodNotAllowed, resp.StatusCode, "%s /api/aibots must be rejected (read-only)", method)
 	}
 }
+
+// TestGetAIBots_ByBotAggregation: per-bot counters are aggregated swarm-wide, sorted by blocked
+// desc, with category/highPriority preserved; blockedToday sums the per-day buckets.
+func TestGetAIBots_ByBotAggregation(t *testing.T) {
+	today := time.Now().UTC().Format("20060102")
+	reader := &mockAIBotsReader{
+		nodes: map[string]*aibotsNode{
+			"mx01": {
+				Matched: 30, Blocked: 20,
+				Cat: map[string]int64{}, BlockCat: map[string]int64{}, HP: map[string]int64{}, Referral: map[string]int64{},
+				Bot: map[string]*aibotsBotCount{
+					"GPTBot":     {Category: "ai-training", HighPriority: false, Matched: 10, Blocked: 5},
+					"Bytespider": {Category: "ai-training", HighPriority: true, Matched: 20, Blocked: 15},
+				},
+				BlockedByDay: map[string]int64{today: 20},
+			},
+			"mx02": {
+				Matched: 7, Blocked: 3,
+				Cat: map[string]int64{}, BlockCat: map[string]int64{}, HP: map[string]int64{}, Referral: map[string]int64{},
+				Bot:          map[string]*aibotsBotCount{"GPTBot": {Category: "ai-training", Matched: 7, Blocked: 3}},
+				BlockedByDay: map[string]int64{today: 3},
+			},
+		},
+	}
+	h := aibotsTestHandler(t, reader, "ttdf-valkey-master:6379", true)
+	server := httptest.NewServer(h.createRouter())
+	defer server.Close()
+
+	resp, err := http.Get(server.URL + "/api/aibots")
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	var out AIBotsResponse
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&out))
+
+	require.Len(t, out.ByBot, 2)
+	// Sorted by blocked desc: Bytespider (15) before GPTBot (5+3=8).
+	assert.Equal(t, "Bytespider", out.ByBot[0].Name)
+	assert.Equal(t, int64(15), out.ByBot[0].Blocked)
+	assert.Equal(t, int64(20), out.ByBot[0].Matched)
+	assert.True(t, out.ByBot[0].HighPriority)
+	assert.Equal(t, "ai-training", out.ByBot[0].Category)
+	assert.Equal(t, "GPTBot", out.ByBot[1].Name)
+	assert.Equal(t, int64(8), out.ByBot[1].Blocked)
+	assert.Equal(t, int64(17), out.ByBot[1].Matched)
+	assert.False(t, out.ByBot[1].HighPriority)
+	// blocked today summed across nodes.
+	assert.Equal(t, int64(23), out.BlockedToday)
+}

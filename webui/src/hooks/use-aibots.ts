@@ -26,6 +26,15 @@ export type AibotsReferral = {
   count: number
 }
 
+// AibotsBot is one bot NAME's swarm-wide counters (the actual bot names seen, not just category).
+export type AibotsBot = {
+  name: string
+  category: string
+  highPriority: boolean // bot ignores robots.txt (respect:no)
+  matched: number
+  blocked: number
+}
+
 export type AibotsConnHealth = {
   state: 'connected' | 'degraded' | 'down' | string
   heartbeatMs?: number
@@ -74,6 +83,10 @@ export type AibotsResponse = {
   list: { size: number; lastRefresh?: number }
   totals: AibotsNode
   byCategory: AibotsCategory[]
+  // byBot: actual bot names seen, swarm-wide, sorted blocked desc.
+  byBot?: AibotsBot[]
+  // blockedToday: swarm-wide total blocked since UTC midnight (resets daily).
+  blockedToday?: number
   referrals: AibotsReferral[]
   nodes: Record<string, AibotsNode>
   connection: Record<string, AibotsConnHealth>

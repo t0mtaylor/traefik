@@ -397,3 +397,33 @@ func TestPublishHealth_WritesDecodableHeartbeat(t *testing.T) {
 		t.Fatalf("heartbeat version missing, want provenance")
 	}
 }
+
+// TestPerBotAndDailyCounters: a blocked match increments the per-bot matched+blocked fields
+// (bot:<name>:<category>:<hp>:metric, lazily created) and the per-UTC-day blocked bucket.
+func TestPerBotAndDailyCounters(t *testing.T) {
+	fs := &fakeStore{}
+	a, _ := testAI(t, false, 403, sampleRecs) // block mode
+	a.store = fs
+	a.stats = newStatsCollector(fs, "aibots:stats:", "mxtest")
+
+	// Bytespider is ai-training + respect:no (HighPriority) in sampleRecs.
+	rr := doReq(a, "/", "Bytespider", nil)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for blocked bot, got %d", rr.Code)
+	}
+	a.stats.flush(context.Background())
+
+	today := time.Now().UTC().Format("20060102")
+	want := map[string]int64{
+		"aibots:stats:mxtest:matched":                              1,
+		"aibots:stats:mxtest:blocked":                              1,
+		"aibots:stats:mxtest:bot:Bytespider:ai-training:1:matched": 1,
+		"aibots:stats:mxtest:bot:Bytespider:ai-training:1:blocked": 1,
+		"aibots:stats:mxtest:blocked:day:" + today:                 1,
+	}
+	for k, w := range want {
+		if got := fs.flushIncr[k]; got != w {
+			t.Fatalf("flushIncr[%q] = %d, want %d (all=%v)", k, got, w, fs.flushIncr)
+		}
+	}
+}

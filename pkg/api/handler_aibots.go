@@ -50,6 +50,28 @@ type aibotsNode struct {
 	BlockCat    map[string]int64 `json:"-"`
 	HP          map[string]int64 `json:"-"`
 	Referral    map[string]int64 `json:"-"`
+	// Bot is the per-bot-name counters for this node (name -> matched/blocked + static meta).
+	Bot map[string]*aibotsBotCount `json:"-"`
+	// BlockedByDay is the per-UTC-day total-blocked buckets (YYYYMMDD -> count) for this node.
+	BlockedByDay map[string]int64 `json:"-"`
+}
+
+// aibotsBotCount is one node's counters for a single bot (plus its static category / priority,
+// carried in the valkey field key so the read-only handler needs no matcher).
+type aibotsBotCount struct {
+	Category     string
+	HighPriority bool
+	Matched      int64
+	Blocked      int64
+}
+
+// aibotsBot is a swarm-wide per-bot row in the /api/aibots response.
+type aibotsBot struct {
+	Name         string `json:"name"`
+	Category     string `json:"category"`
+	HighPriority bool   `json:"highPriority"` // bot ignores robots.txt (respect:no)
+	Matched      int64  `json:"matched"`
+	Blocked      int64  `json:"blocked"`
 }
 
 type aibotsCategory struct {
@@ -121,7 +143,12 @@ type AIBotsResponse struct {
 	List          aibotsListInfo               `json:"list"`
 	Totals        aibotsNode                   `json:"totals"`
 	ByCategory    []aibotsCategory             `json:"byCategory"`
-	Referrals     []aibotsReferral             `json:"referrals"`
+	// ByBot lists the actual bot NAMES seen (swarm-wide), sorted by blocked desc. The user wants
+	// the real bot names that were blocked, not just the category rollup (ByCategory).
+	ByBot []aibotsBot `json:"byBot"`
+	// BlockedToday is the swarm-wide total blocked since UTC midnight (resets daily).
+	BlockedToday int64            `json:"blockedToday"`
+	Referrals    []aibotsReferral `json:"referrals"`
 	Nodes         map[string]*aibotsNode       `json:"nodes"`
 	Connection    map[string]*aibotsConnHealth `json:"connection"`
 	ConnectionAgg aibotsConnHealth             `json:"connectionAgg"`
@@ -175,6 +202,7 @@ func (h *Handler) getAIBots(rw http.ResponseWriter, request *http.Request) {
 		Nodes:         map[string]*aibotsNode{},
 		Connection:    map[string]*aibotsConnHealth{},
 		ByCategory:    []aibotsCategory{},
+		ByBot:         []aibotsBot{},
 		Referrals:     []aibotsReferral{},
 		Middlewares:   []aibotsMiddleware{},
 		ConnectionAgg: aibotsConnHealth{State: "down"},
@@ -271,6 +299,47 @@ func (h *Handler) getAIBots(rw http.ResponseWriter, request *http.Request) {
 		}
 		return resp.Referrals[i].Host < resp.Referrals[j].Host
 	})
+
+	// Per-bot aggregation (swarm-wide), sorted by blocked desc then matched desc then name.
+	botAgg := map[string]*aibotsBot{}
+	for _, n := range resp.Nodes {
+		for name, bc := range n.Bot {
+			if bc == nil {
+				continue
+			}
+			b := botAgg[name]
+			if b == nil {
+				b = &aibotsBot{Name: name}
+				botAgg[name] = b
+			}
+			if bc.Category != "" {
+				b.Category = bc.Category
+			}
+			if bc.HighPriority {
+				b.HighPriority = true
+			}
+			b.Matched += bc.Matched
+			b.Blocked += bc.Blocked
+		}
+	}
+	for _, b := range botAgg {
+		resp.ByBot = append(resp.ByBot, *b)
+	}
+	sort.Slice(resp.ByBot, func(i, j int) bool {
+		if resp.ByBot[i].Blocked != resp.ByBot[j].Blocked {
+			return resp.ByBot[i].Blocked > resp.ByBot[j].Blocked
+		}
+		if resp.ByBot[i].Matched != resp.ByBot[j].Matched {
+			return resp.ByBot[i].Matched > resp.ByBot[j].Matched
+		}
+		return resp.ByBot[i].Name < resp.ByBot[j].Name
+	})
+
+	// Blocked today (UTC), swarm-wide, from the per-day buckets.
+	today := time.Now().UTC().Format("20060102")
+	for _, n := range resp.Nodes {
+		resp.BlockedToday += n.BlockedByDay[today]
+	}
 
 	// Connection health from the cached heartbeats (BOOM/JSON), decoded via boomcodec.Unmarshal.
 	if health, err := reader.Health(ctx, aibotsHealthPrefix); err == nil {
@@ -611,7 +680,7 @@ func (r *valkeyAIBotsReader) StatsByNode(ctx context.Context, prefix string) (ma
 		v, _ := strconv.ParseInt(val, 10, 64)
 		n := nodes[node]
 		if n == nil {
-			n = &aibotsNode{Cat: map[string]int64{}, BlockCat: map[string]int64{}, HP: map[string]int64{}, Referral: map[string]int64{}}
+			n = &aibotsNode{Cat: map[string]int64{}, BlockCat: map[string]int64{}, HP: map[string]int64{}, Referral: map[string]int64{}, Bot: map[string]*aibotsBotCount{}, BlockedByDay: map[string]int64{}}
 			nodes[node] = n
 		}
 		switch {
@@ -627,6 +696,26 @@ func (r *valkeyAIBotsReader) StatsByNode(ctx context.Context, prefix string) (ma
 			n.ListSize = v
 		case field == "refresh_ts":
 			n.LastRefresh = v
+		case strings.HasPrefix(field, "bot:"):
+			// bot:<name>:<category>:<hp>:<metric>  (name+category sanitized, so exactly 5 parts)
+			parts := strings.Split(field, ":")
+			if len(parts) != 5 {
+				continue
+			}
+			bname, bcat, bhp, metric := parts[1], parts[2], parts[3], parts[4]
+			bc := n.Bot[bname]
+			if bc == nil {
+				bc = &aibotsBotCount{Category: bcat, HighPriority: bhp == "1"}
+				n.Bot[bname] = bc
+			}
+			switch metric {
+			case "matched":
+				bc.Matched = v
+			case "blocked":
+				bc.Blocked = v
+			}
+		case strings.HasPrefix(field, "blocked:day:"):
+			n.BlockedByDay[strings.TrimPrefix(field, "blocked:day:")] = v
 		case strings.HasPrefix(field, "blockcat:"):
 			n.BlockCat[strings.TrimPrefix(field, "blockcat:")] = v
 		case strings.HasPrefix(field, "cat:"):

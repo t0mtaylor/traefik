@@ -48,11 +48,30 @@ const sample: AibotsResponse = {
     ],
     'ai-bots-block': [],
   },
+  byBot: [
+    { name: 'Bytespider', category: 'ai-training', highPriority: true, matched: 20, blocked: 15 },
+    { name: 'GPTBot', category: 'ai-training', highPriority: false, matched: 17, blocked: 8 },
+  ],
+  blockedToday: 23,
 }
 
 afterEach(() => vi.clearAllMocks())
 
 describe('<AIBots />', () => {
+  it('shows the by-bot table (real bot names + priority) and the blocked-rate panel', () => {
+    vi.mocked(useAibots).mockReturnValue({ data: sample, error: undefined, isLoading: false })
+    const { getByTestId } = renderWithProviders(<AIBots />)
+    const bots = getByTestId('aibots-bot-table')
+    expect(bots).toHaveTextContent('Bytespider')
+    expect(bots).toHaveTextContent('GPTBot')
+    expect(bots).toHaveTextContent('high') // Bytespider ignores robots.txt
+    const rate = getByTestId('aibots-rate')
+    expect(rate).toHaveTextContent('Blocked today')
+    expect(rate).toHaveTextContent('23')
+    // sparkline starts empty on the first render (needs >=2 polls for a rate)
+    expect(getByTestId('aibots-rate-empty')).toBeInTheDocument()
+  })
+
   it('groups each middleware once and shows where it is applied (entrypoint badge + empty state)', () => {
     vi.mocked(useAibots).mockReturnValue({ data: sample, error: undefined, isLoading: false })
     const { getByTestId, getAllByTestId } = renderWithProviders(<AIBots />)
@@ -97,9 +116,10 @@ describe('<AIBots />', () => {
 
   it('flags a high-priority category in the by-category table', () => {
     vi.mocked(useAibots).mockReturnValue({ data: sample, error: undefined, isLoading: false })
-    const { getByTestId, getByText } = renderWithProviders(<AIBots />)
+    const { getByTestId } = renderWithProviders(<AIBots />)
     expect(getByTestId('aibots-category-table')).toHaveTextContent('ai-training')
-    expect(getByText('high')).toBeInTheDocument()
+    // scope to the category table: the by-bot table also renders a "high" badge now
+    expect(getByTestId('aibots-category-table')).toHaveTextContent('high')
   })
 
   it('renders the block mode banner', () => {

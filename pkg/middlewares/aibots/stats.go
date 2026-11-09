@@ -2,10 +2,11 @@ package aibots
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/traefik/traefik/v3/pkg/instanceinfo"
-	"time"
 )
 
 // defaultStatsPrefix mirrors dynamic.AIBotsDefaultStatsPrefix; duplicated as a local const to
@@ -36,6 +37,46 @@ func blockCatField(c string) string { return "blockcat:" + c }
 func hpField(c string) string       { return "hp:" + c } // high-priority (respect:no) matches
 func referralField(h string) string { return "referral:" + h }
 
+// sanitizeField maps a token/category to a safe valkey-field segment: only [A-Za-z0-9._-] survive,
+// everything else (including ':') becomes '_'. This guarantees the composite per-bot field
+// bot:<name>:<category>:<hp>:<metric> always splits into exactly five ':'-separated parts, so the
+// read-only handler can recover name/category/hp without the matcher.
+func sanitizeField(v string) string {
+	if v == "" {
+		return "_"
+	}
+	b := make([]byte, 0, len(v))
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		switch {
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '.', c == '_', c == '-':
+			b = append(b, c)
+		default:
+			b = append(b, '_')
+		}
+	}
+	return string(b)
+}
+
+func hpFlag(hp bool) string {
+	if hp {
+		return "1"
+	}
+	return "0"
+}
+
+// botField builds bot:<name>:<category>:<hp>:<metric> (metric = matched|blocked). Per-bot counters
+// are created lazily (incrDyn) only for bots actually seen.
+func botField(name, category string, hp bool, metric string) string {
+	return "bot:" + sanitizeField(name) + ":" + sanitizeField(category) + ":" + hpFlag(hp) + ":" + metric
+}
+
+// dailyBlockedField is the per-UTC-day total-blocked bucket blocked:day:<YYYYMMDD>. A new day uses
+// a new field (starting at 0), so "blocked today" resets at UTC midnight with no cron.
+func dailyBlockedField(t time.Time) string {
+	return "blocked:day:" + t.UTC().Format("20060102")
+}
+
 // statsCollector mirrors the hot-path counters into valkey as per-node keys for the read-only
 // dashboard. The hot path only does a lock-free atomic add on a pre-created counter; a background
 // flusher pipelines the accumulated deltas to valkey. Fail-open: a flush error never touches the
@@ -47,6 +88,9 @@ type statsCollector struct {
 
 	counts map[string]*atomic.Int64 // cumulative deltas, swapped to 0 on flush
 	gauges map[string]*atomic.Int64 // absolute values, read on flush
+	// dyn holds DYNAMIC counters (per-bot + per-UTC-day) created lazily on first sight, so only
+	// fields actually seen ever exist (bounded). field(string) -> *atomic.Int64.
+	dyn sync.Map
 
 	lastFlushOkMs atomic.Int64
 }
@@ -112,6 +156,21 @@ func (s *statsCollector) incr(field string) {
 	}
 }
 
+// incrDyn bumps a DYNAMIC counter (per-bot / per-day), creating it on first sight. Called only on
+// an actual bot MATCH (rare relative to total traffic), so the sync.Map write is off the common
+// request path; repeat hits for the same field are a lock-free Load. nil-safe.
+func (s *statsCollector) incrDyn(field string) {
+	if s == nil {
+		return
+	}
+	if v, ok := s.dyn.Load(field); ok {
+		v.(*atomic.Int64).Add(1)
+		return
+	}
+	v, _ := s.dyn.LoadOrStore(field, &atomic.Int64{})
+	v.(*atomic.Int64).Add(1)
+}
+
 func (s *statsCollector) setGauge(field string, v int64) {
 	if s == nil {
 		return
@@ -135,6 +194,13 @@ func (s *statsCollector) flush(ctx context.Context) {
 			incr[s.key(field)] = d
 		}
 	}
+	// Dynamic per-bot / per-day counters.
+	s.dyn.Range(func(k, v any) bool {
+		if d := v.(*atomic.Int64).Swap(0); d != 0 {
+			incr[s.key(k.(string))] = d
+		}
+		return true
+	})
 	set := make(map[string]int64, len(s.gauges))
 	for field, g := range s.gauges {
 		set[s.key(field)] = g.Load()
@@ -149,6 +215,10 @@ func (s *statsCollector) flush(ctx context.Context) {
 			suffix := fullKey[len(s.prefix)+len(s.node)+1:]
 			if c, ok := s.counts[suffix]; ok {
 				c.Add(d)
+				continue
+			}
+			if v, ok := s.dyn.Load(suffix); ok {
+				v.(*atomic.Int64).Add(d)
 			}
 		}
 		return

@@ -10,7 +10,7 @@ const epBadge = (u: API.MiddlewareUsage): { variant?: 'green' | 'orange'; label:
 
 // MiddlewareUsageList renders the "Applied to (N)" list for one middleware, or a clear
 // "Not attached to any router" when it has no usage.
-export const MiddlewareUsageList = ({ usage }: { usage?: API.MiddlewareUsage[] }) => {
+export const MiddlewareUsageList = ({ usage, columns }: { usage?: API.MiddlewareUsage[]; columns?: boolean }) => {
   if (!usage || usage.length === 0) {
     return (
       <Text data-testid="mw-usage-empty" css={{ color: '$grayBlue9', fontSize: '$1', fontStyle: 'italic' }}>
@@ -18,37 +18,43 @@ export const MiddlewareUsageList = ({ usage }: { usage?: API.MiddlewareUsage[] }
       </Text>
     )
   }
+  const entries = usage.map((u, i) => {
+    const b = epBadge(u)
+    return (
+      <Flex
+        key={`${u.router}-${i}`}
+        align="center"
+        css={{ gap: '$2', flexWrap: 'wrap', minWidth: 0 }}
+        data-testid="mw-usage-entry"
+      >
+        <Badge variant={b.variant} data-testid={`mw-usage-ep-${b.label}`}>
+          {b.label}
+        </Badge>
+        <Text css={{ fontFamily: 'monospace', color: '$hiContrast', fontSize: '$1', wordBreak: 'break-all' }}>
+          {u.service || u.router}
+        </Text>
+        {u.rule && (
+          <Text css={{ color: '$grayBlue9', fontSize: '$1', fontFamily: 'monospace', wordBreak: 'break-all' }}>
+            {u.rule}
+          </Text>
+        )}
+        {u.service && u.router && (
+          <Text css={{ color: '$grayBlue9', fontSize: '$1', wordBreak: 'break-all' }}>({u.router})</Text>
+        )}
+      </Flex>
+    )
+  })
   return (
     <Flex direction="column" gap={1} css={{ minWidth: 0 }} data-testid="mw-usage">
       <Text css={{ color: '$grayBlue9', fontSize: '$1', textTransform: 'uppercase', letterSpacing: 0.2 }}>
         Applied to ({usage.length})
       </Text>
-      {usage.map((u, i) => {
-        const b = epBadge(u)
-        return (
-          <Flex
-            key={`${u.router}-${i}`}
-            align="center"
-            css={{ gap: '$2', flexWrap: 'wrap', minWidth: 0 }}
-            data-testid="mw-usage-entry"
-          >
-            <Badge variant={b.variant} data-testid={`mw-usage-ep-${b.label}`}>
-              {b.label}
-            </Badge>
-            <Text css={{ fontFamily: 'monospace', color: '$hiContrast', fontSize: '$1', wordBreak: 'break-all' }}>
-              {u.service || u.router}
-            </Text>
-            {u.rule && (
-              <Text css={{ color: '$grayBlue9', fontSize: '$1', fontFamily: 'monospace', wordBreak: 'break-all' }}>
-                {u.rule}
-              </Text>
-            )}
-            {u.service && u.router && (
-              <Text css={{ color: '$grayBlue9', fontSize: '$1', wordBreak: 'break-all' }}>({u.router})</Text>
-            )}
-          </Flex>
-        )
-      })}
+      {columns ? (
+        // Multi-column grid so the applied-to list uses the full card width instead of one column.
+        <Grid css={{ gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 300px), 1fr))', gap: '$1 $4' }}>{entries}</Grid>
+      ) : (
+        entries
+      )}
     </Flex>
   )
 }

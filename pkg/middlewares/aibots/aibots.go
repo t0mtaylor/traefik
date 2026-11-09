@@ -200,6 +200,7 @@ func (a *aiBots) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	if matched {
 		a.stats.incr(statMatched)
 		a.stats.incr(catField(rec.Category))
+		a.stats.incrDyn(botField(rec.Token, rec.Category, rec.HighPriority, "matched"))
 		a.metrics.matched(rec.Category)
 		if rec.HighPriority {
 			a.stats.incr(hpField(rec.Category))
@@ -216,6 +217,8 @@ func (a *aiBots) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		// Block mode.
 		a.stats.incr(statBlocked)
 		a.stats.incr(blockCatField(rec.Category))
+		a.stats.incrDyn(botField(rec.Token, rec.Category, rec.HighPriority, "blocked"))
+		a.stats.incrDyn(dailyBlockedField(time.Now()))
 		a.metrics.blocked(rec.Category)
 		a.metrics.action(ActionBlock)
 		a.logMatch(req, rec, "block")

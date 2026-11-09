@@ -1,11 +1,12 @@
 import { Badge, Box, Card, Flex, Grid, H2, Text, Tooltip } from '@traefik-labs/faency'
-import { ReactNode, useMemo } from 'react'
+import { ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 
 import { MiddlewareUsageList } from 'components/MiddlewareUsage'
 import ServedByLine from 'components/ServedByLine'
 import useAibots, {
   AibotsCategory,
   AibotsConfig,
+  AibotsBot,
   AibotsConnHealth,
   AibotsMiddleware,
   AibotsNode,
@@ -306,9 +307,9 @@ const mwModeStyle = (mode: string): { variant?: 'red' | 'orange'; label: string 
       ? { variant: 'orange', label: 'MONITOR' }
       : { variant: undefined, label: (mode || 'unknown').toUpperCase() }
 
-// MiddlewaresPanel groups by middleware name (usage shown ONCE per name, not per node): each card
-// shows the middleware's live mode, the per-node heartbeat rows as sub-detail, and an "Applied to"
-// list of the routers that use it. Monitor and block are tracked separately, each with its mode.
+// MiddlewaresPanel groups by middleware name. Full-width cards (one per middleware) use the whole
+// page: header + mode badge, a compact row of node-heartbeat chips, and the "Applied to" list laid
+// out as a multi-column grid instead of one cramped column.
 const MiddlewaresPanel = ({
   middlewares,
   usage,
@@ -316,9 +317,9 @@ const MiddlewaresPanel = ({
   middlewares?: AibotsMiddleware[]
   usage?: Record<string, API.MiddlewareUsage[]>
 }) => {
-  // Memoize the grouping so a 10s poll (new data identity each tick) doesn't rebuild these on
-  // every render: byName groups the per-node heartbeats once; names is the sorted union of
-  // heartbeat names + usage keys.
+  // Memoize the grouping so a 10s poll (new data identity each tick) doesn't rebuild these every
+  // render: byName groups the per-node heartbeats once; names is the sorted union of heartbeat
+  // names + usage keys.
   const { names, byName } = useMemo(() => {
     const byName: Record<string, AibotsMiddleware[]> = {}
     for (const m of middlewares || []) {
@@ -330,42 +331,194 @@ const MiddlewaresPanel = ({
   }, [middlewares, usage])
   if (names.length === 0) return null
   return (
-    <Flex direction="column" gap={2} data-testid="aibots-middlewares">
+    <Flex direction="column" gap={3} data-testid="aibots-middlewares" css={{ width: '100%' }}>
       <H2 css={{ fontSize: '$5', color: '$headingDefault' }}>Middlewares</H2>
       <Text css={{ color: '$grayBlue9', fontSize: '$2' }}>
         Each aibots middleware on this instance with its live mode, the nodes reporting it, and where it is applied.
         The monitor and block middlewares are tracked separately, so both show their real mode.
       </Text>
-      <Grid css={{ gridTemplateColumns: autoGrid(320), gap: '$3' }}>
+      <Flex direction="column" gap={3} css={{ width: '100%' }}>
         {names.map((name) => {
           const rows = byName[name] || []
           const mode = rows.find((r) => r.mode)?.mode || ''
           const st = mwModeStyle(mode)
           return (
-            <Card key={name} css={{ p: '$3', minWidth: 0 }} data-testid={`aibots-mw-${name}`}>
-              <Flex direction="column" gap={2} css={{ minWidth: 0 }}>
-                <Flex align="center" justify="between" css={{ gap: '$2' }}>
+            <Card key={name} css={{ p: '$3', width: '100%', minWidth: 0 }} data-testid={`aibots-mw-${name}`}>
+              <Flex direction="column" gap={3} css={{ minWidth: 0 }}>
+                <Flex align="center" css={{ gap: '$3', flexWrap: 'wrap' }}>
                   <Text css={{ fontFamily: 'monospace', fontWeight: '$semiBold', color: '$hiContrast', wordBreak: 'break-all' }}>
                     {name || '\u2014'}
                   </Text>
                   <Badge variant={st.variant}>{st.label}</Badge>
+                  {rows.length > 0 && (
+                    <Flex css={{ gap: '$2', flexWrap: 'wrap' }} data-testid="aibots-mw-nodes">
+                      {rows.map((r, i) => (
+                        <Flex
+                          key={`${r.node}-${i}`}
+                          align="center"
+                          css={{ gap: '$1', px: '$2', py: '$1', borderRadius: '$2', backgroundColor: '$grayBlue3', minWidth: 0 }}
+                          data-testid="aibots-mw-node"
+                        >
+                          <StatusDot state={r.state} />
+                          <Text css={{ color: '$hiContrast', fontSize: '$1' }}>{r.nodeName || r.node}</Text>
+                          {r.container && (
+                            <Text css={{ color: '$grayBlue9', fontSize: '$1', fontFamily: 'monospace' }}>{r.container}</Text>
+                          )}
+                          {r.heartbeatMs ? (
+                            <Text css={{ color: '$grayBlue9', fontSize: '$1' }}>{ago(r.heartbeatMs)}</Text>
+                          ) : null}
+                        </Flex>
+                      ))}
+                    </Flex>
+                  )}
                 </Flex>
-                {rows.map((r, i) => (
-                  <Flex key={`${r.node}-${i}`} align="center" css={{ gap: '$2', flexWrap: 'wrap' }} data-testid="aibots-mw-node">
-                    <StatusDot state={r.state} />
-                    <Text css={{ color: '$grayBlue9', fontSize: '$1' }}>
-                      {r.nodeName || r.node}
-                      {r.heartbeatMs ? ` \u00b7 ${ago(r.heartbeatMs)}` : ''}
-                    </Text>
-                    <Provenance nodeName={undefined} container={r.container} version={r.version} />
-                  </Flex>
-                ))}
-                <MiddlewareUsageList usage={usage?.[name]} />
+                <MiddlewareUsageList usage={usage?.[name]} columns />
               </Flex>
             </Card>
           )
         })}
+      </Flex>
+    </Flex>
+  )
+}
+
+// ByBotTable lists the actual bot NAMES seen (swarm-wide), sorted by blocked desc. This is the
+// detail the user asked for — real bot names that were blocked, not just the category rollup.
+const ByBotTable = ({ rows }: { rows: AibotsBot[] }) => {
+  if (rows.length === 0) {
+    return (
+      <Text css={{ color: '$grayBlue9' }} data-testid="aibots-no-bots">
+        No bot matches yet.
+      </Text>
+    )
+  }
+  return (
+    <Card css={{ p: 0, overflow: 'hidden' }}>
+      <Box css={{ overflowX: 'auto' }}>
+        <Box as="table" css={{ width: '100%', borderCollapse: 'collapse' }} data-testid="aibots-bot-table">
+          <Box as="thead">
+            <Box as="tr" css={{ textAlign: 'left', borderBottom: '1px solid $colors$tableRowBorder' }}>
+              <Th>Bot</Th>
+              <Th>Category</Th>
+              <Th>Matched</Th>
+              <Th>Blocked</Th>
+              <Th>Priority</Th>
+            </Box>
+          </Box>
+          <Box as="tbody">
+            {rows.map((b) => (
+              <Box as="tr" key={b.name} css={{ borderBottom: '1px solid $colors$tableRowBorder' }}>
+                <Td mono>{b.name}</Td>
+                <Td mono>{b.category || '\u2014'}</Td>
+                <Td>{fmt(b.matched)}</Td>
+                <Td>{fmt(b.blocked)}</Td>
+                <Td>
+                  {b.highPriority ? (
+                    <Tooltip content="This bot ignores robots.txt (respect: No).">
+                      <Box as="span" css={{ cursor: 'help' }}>
+                        <Badge variant="red">high</Badge>
+                      </Box>
+                    </Tooltip>
+                  ) : (
+                    <Badge>normal</Badge>
+                  )}
+                </Td>
+              </Box>
+            ))}
+          </Box>
+        </Box>
+      </Box>
+    </Card>
+  )
+}
+
+// RATE_SAMPLES bounds the rolling sparkline window (30 polls x 10s = ~5 min).
+const RATE_SAMPLES = 30
+
+// useBlockedRate derives, from successive /api/aibots polls, the live blocks/sec and a rolling
+// history of blocked-per-interval. It keeps the previous cumulative sample in a ref and appends on
+// each new poll (keyed on timestamp+cumulative, both primitives) inside an effect — no
+// setState-in-render, no per-second ticker. Counter resets (task restart -> lower cumulative) are
+// treated as 0 for that interval rather than a negative spike.
+function useBlockedRate(timestamp?: number, cumulativeBlocked?: number): { ratePerSec: number; history: number[] } {
+  const [history, setHistory] = useState<number[]>([])
+  const [ratePerSec, setRatePerSec] = useState(0)
+  const last = useRef<{ t: number; blocked: number } | null>(null)
+  useEffect(() => {
+    if (typeof timestamp !== 'number' || typeof cumulativeBlocked !== 'number') return
+    const prev = last.current
+    last.current = { t: timestamp, blocked: cumulativeBlocked }
+    if (!prev) return
+    const dt = (timestamp - prev.t) / 1000
+    if (dt <= 0) return
+    const delta = cumulativeBlocked - prev.blocked
+    const perInterval = delta > 0 ? delta : 0
+    setRatePerSec(perInterval / dt)
+    setHistory((h) => [...h, perInterval].slice(-RATE_SAMPLES))
+  }, [timestamp, cumulativeBlocked])
+  return { ratePerSec, history }
+}
+
+// BlockedSparkline is a lightweight inline-SVG bar sparkline of blocked-per-poll. Single series, so
+// no legend; the heading + aria-label carry identity. Danger-red marks, baseline-anchored.
+const BlockedSparkline = ({ values }: { values: number[] }) => {
+  const H = 48
+  const n = values.length
+  if (n === 0) {
+    return (
+      <Text data-testid="aibots-rate-empty" css={{ color: '$grayBlue9', fontSize: '$1' }}>
+        Collecting rate data… (updates every poll)
+      </Text>
+    )
+  }
+  const max = Math.max(1, ...values)
+  const slot = 10
+  const gap = 2
+  const W = n * slot
+  const latest = values[n - 1]
+  return (
+    <svg
+      data-testid="aibots-rate-spark"
+      role="img"
+      aria-label={`Blocked per 10s poll over the last ${n} polls; latest ${latest}`}
+      viewBox={`0 0 ${W} ${H}`}
+      preserveAspectRatio="none"
+      width="100%"
+      height={H}
+      style={{ display: 'block' }}
+    >
+      {values.map((v, i) => {
+        const bh = Math.max(1, (v / max) * (H - 2))
+        return <rect key={i} x={i * slot} y={H - bh} width={slot - gap} height={bh} rx={1.5} fill="#e5484d" />
+      })}
+    </svg>
+  )
+}
+
+// BlockedRatePanel shows live blocks/sec (poll deltas), blocked-today (UTC, backend day bucket),
+// cumulative blocked, and the rolling sparkline.
+const BlockedRatePanel = ({ data }: { data: AibotsResponse }) => {
+  const { ratePerSec, history } = useBlockedRate(data.timestamp, data.totals?.blocked)
+  return (
+    <Flex direction="column" gap={2} data-testid="aibots-rate" css={{ width: '100%' }}>
+      <H2 css={{ fontSize: '$5', color: '$headingDefault' }}>Blocked rate</H2>
+      <Text css={{ color: '$grayBlue9', fontSize: '$2' }}>
+        Live blocks/sec computed client-side from successive polls (10s), total blocked since UTC midnight, and the
+        cumulative total since task restart.
+      </Text>
+      <Grid css={{ gridTemplateColumns: autoGrid(190), gap: '$3' }}>
+        <StatTile emphasis label="Blocks / sec" value={ratePerSec.toFixed(2)} hint="from poll deltas (10s)" />
+        <StatTile label="Blocked today" value={fmt(data.blockedToday)} hint="since UTC midnight · resets daily" />
+        <StatTile label="Blocked (cumulative)" value={fmt(data.totals?.blocked)} hint="since task restart, swarm-wide" />
       </Grid>
+      <Card css={{ p: '$3' }}>
+        <Flex direction="column" gap={1} css={{ minWidth: 0 }}>
+          <Text css={{ color: '$grayBlue9', fontSize: '$1', textTransform: 'uppercase', letterSpacing: 0.2 }}>
+            Blocked per 10s poll (last {history.length})
+          </Text>
+          <BlockedSparkline values={history} />
+        </Flex>
+      </Card>
     </Flex>
   )
 }
@@ -409,6 +562,8 @@ export const AIBotsView = ({ data }: { data: AibotsResponse }) => {
 
       <MiddlewaresPanel middlewares={data.middlewares} usage={data.usage} />
 
+      <BlockedRatePanel data={data} />
+
       <Flex direction="column" gap={2}>
         <H2 css={{ fontSize: '$5', color: '$headingDefault' }}>Totals (swarm-wide)</H2>
         <Grid css={{ gridTemplateColumns: autoGrid(180), gap: '$3' }}>
@@ -426,6 +581,15 @@ export const AIBotsView = ({ data }: { data: AibotsResponse }) => {
           robots.txt.
         </Text>
         <CategoryTable rows={data.byCategory || []} />
+      </Flex>
+
+      <Flex direction="column" gap={2}>
+        <H2 css={{ fontSize: '$5', color: '$headingDefault' }}>By bot</H2>
+        <Text css={{ color: '$grayBlue9', fontSize: '$2' }}>
+          The actual AI-bot names seen, sorted by most blocked. &quot;high&quot; priority means the bot ignores
+          robots.txt.
+        </Text>
+        <ByBotTable rows={data.byBot || []} />
       </Flex>
 
       <Flex direction="column" gap={3}>
