@@ -32,13 +32,19 @@ export type BoomResponse = {
   usage?: Record<string, API.MiddlewareUsage[]>
 }
 
-// Poll interval for the live BOOM view.
-export const BOOM_POLL_INTERVAL = 5000
+// Poll interval for the live BOOM view (live but not realtime).
+export const BOOM_POLL_INTERVAL = 10000
+
+// Single shared SWR config for the '/boom' key — same key + same options in both hooks so SWR
+// dedupes to one request (no conflicting-options churn); focus/hidden revalidation off.
+export const BOOM_SWR_CONFIG = {
+  refreshInterval: BOOM_POLL_INTERVAL,
+  revalidateOnFocus: false,
+  refreshWhenHidden: false,
+}
 
 const useBoom = (): { data?: BoomResponse; error?: Error; isLoading: boolean } => {
-  const { data, error, isLoading } = useSWR<BoomResponse>('/boom', {
-    refreshInterval: BOOM_POLL_INTERVAL,
-  })
+  const { data, error, isLoading } = useSWR<BoomResponse>('/boom', BOOM_SWR_CONFIG)
   return { data, error, isLoading }
 }
 
@@ -48,6 +54,6 @@ export default useBoom
 // enabled). Gates the BOOM nav tab. One-shot (no polling) and strict: unknown/loading -> false,
 // so the tab never flashes on an instance with no BOOM middleware and no recorded savings.
 export const useBoomEnabled = (): boolean => {
-  const { data } = useSWR<BoomResponse>('/boom', { revalidateOnFocus: false })
+  const { data } = useSWR<BoomResponse>('/boom', BOOM_SWR_CONFIG)
   return data?.enabled === true
 }

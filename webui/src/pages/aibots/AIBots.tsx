@@ -316,9 +316,18 @@ const MiddlewaresPanel = ({
   middlewares?: AibotsMiddleware[]
   usage?: Record<string, API.MiddlewareUsage[]>
 }) => {
-  const names = Array.from(
-    new Set([...(middlewares || []).map((m) => m.middleware), ...Object.keys(usage || {})].filter(Boolean)),
-  ).sort()
+  // Memoize the grouping so a 10s poll (new data identity each tick) doesn't rebuild these on
+  // every render: byName groups the per-node heartbeats once; names is the sorted union of
+  // heartbeat names + usage keys.
+  const { names, byName } = useMemo(() => {
+    const byName: Record<string, AibotsMiddleware[]> = {}
+    for (const m of middlewares || []) {
+      if (!byName[m.middleware]) byName[m.middleware] = []
+      byName[m.middleware].push(m)
+    }
+    const names = Array.from(new Set([...Object.keys(byName), ...Object.keys(usage || {})].filter(Boolean))).sort()
+    return { names, byName }
+  }, [middlewares, usage])
   if (names.length === 0) return null
   return (
     <Flex direction="column" gap={2} data-testid="aibots-middlewares">
@@ -329,7 +338,7 @@ const MiddlewaresPanel = ({
       </Text>
       <Grid css={{ gridTemplateColumns: autoGrid(320), gap: '$3' }}>
         {names.map((name) => {
-          const rows = (middlewares || []).filter((m) => m.middleware === name)
+          const rows = byName[name] || []
           const mode = rows.find((r) => r.mode)?.mode || ''
           const st = mwModeStyle(mode)
           return (

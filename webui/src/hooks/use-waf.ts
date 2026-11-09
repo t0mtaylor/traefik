@@ -105,13 +105,19 @@ export type WafResponse = {
   usage?: Record<string, API.MiddlewareUsage[]>
 }
 
-// Poll interval for the live WAF view.
-export const WAF_POLL_INTERVAL = 5000
+// Poll interval for the live WAF view (live but not realtime).
+export const WAF_POLL_INTERVAL = 10000
+
+// Single shared SWR config for the '/waf' key — same key + same options in both hooks so SWR
+// dedupes to one request (no conflicting-options churn); focus/hidden revalidation off.
+export const WAF_SWR_CONFIG = {
+  refreshInterval: WAF_POLL_INTERVAL,
+  revalidateOnFocus: false,
+  refreshWhenHidden: false,
+}
 
 const useWaf = (): { data?: WafResponse; error?: Error; isLoading: boolean } => {
-  const { data, error, isLoading } = useSWR<WafResponse>('/waf', {
-    refreshInterval: WAF_POLL_INTERVAL,
-  })
+  const { data, error, isLoading } = useSWR<WafResponse>('/waf', WAF_SWR_CONFIG)
   return { data, error, isLoading }
 }
 
@@ -121,6 +127,6 @@ export default useWaf
 // instance (GET /api/waf -> enabled). Gates the WAF nav tab. One-shot (no polling) and strict:
 // unknown/loading -> false, so the tab never flashes on the internal (WAF-free) instance.
 export const useWafEnabled = (): boolean => {
-  const { data } = useSWR<WafResponse>('/waf', { revalidateOnFocus: false })
+  const { data } = useSWR<WafResponse>('/waf', WAF_SWR_CONFIG)
   return data?.enabled === true
 }

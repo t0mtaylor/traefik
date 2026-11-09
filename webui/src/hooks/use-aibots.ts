@@ -87,13 +87,22 @@ export type AibotsResponse = {
   usage?: Record<string, API.MiddlewareUsage[]>
 }
 
-// Poll interval for the live AI bots view.
-export const AIBOTS_POLL_INTERVAL = 5000
+// Poll interval for the live AI bots view. Live but not realtime, so 10s is plenty and roughly
+// halves revalidation + re-render churn vs 5s.
+export const AIBOTS_POLL_INTERVAL = 10000
+
+// Single shared SWR config for the '/aibots' key. BOTH hooks below pass the SAME key AND the SAME
+// options object so SWR dedupes them into one request/cache entry — mixing different options on
+// one key is an SWR anti-pattern that triggers extra revalidation. revalidateOnFocus and
+// refreshWhenHidden are off so a window refocus or a backgrounded tab never adds fetches/renders.
+export const AIBOTS_SWR_CONFIG = {
+  refreshInterval: AIBOTS_POLL_INTERVAL,
+  revalidateOnFocus: false,
+  refreshWhenHidden: false,
+}
 
 const useAibots = (): { data?: AibotsResponse; error?: Error; isLoading: boolean } => {
-  const { data, error, isLoading } = useSWR<AibotsResponse>('/aibots', {
-    refreshInterval: AIBOTS_POLL_INTERVAL,
-  })
+  const { data, error, isLoading } = useSWR<AibotsResponse>('/aibots', AIBOTS_SWR_CONFIG)
   return { data, error, isLoading }
 }
 
@@ -104,6 +113,6 @@ export default useAibots
 // strict: unknown/loading -> false, so the tab never flashes on an instance without the
 // middleware.
 export const useAibotsEnabled = (): boolean => {
-  const { data } = useSWR<AibotsResponse>('/aibots', { revalidateOnFocus: false })
+  const { data } = useSWR<AibotsResponse>('/aibots', AIBOTS_SWR_CONFIG)
   return data?.enabled === true
 }

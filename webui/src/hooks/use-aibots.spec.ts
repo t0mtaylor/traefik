@@ -1,7 +1,7 @@
 import { renderHook } from '@testing-library/react'
 import useSWR from 'swr'
 
-import useAibots, { AIBOTS_POLL_INTERVAL, useAibotsEnabled } from 'hooks/use-aibots'
+import useAibots, { AIBOTS_POLL_INTERVAL, AIBOTS_SWR_CONFIG, useAibotsEnabled } from 'hooks/use-aibots'
 
 vi.mock('swr')
 
@@ -11,8 +11,10 @@ describe('useAibots', () => {
   it('fetches /aibots (→ /api/aibots) and polls on the interval', () => {
     vi.mocked(useSWR).mockReturnValue({ data: undefined, error: undefined, isLoading: true } as never)
     renderHook(() => useAibots())
-    expect(useSWR).toHaveBeenCalledWith('/aibots', { refreshInterval: AIBOTS_POLL_INTERVAL })
-    expect(AIBOTS_POLL_INTERVAL).toBe(5000)
+    expect(useSWR).toHaveBeenCalledWith('/aibots', AIBOTS_SWR_CONFIG)
+    expect(AIBOTS_POLL_INTERVAL).toBe(10000)
+    expect(AIBOTS_SWR_CONFIG.revalidateOnFocus).toBe(false)
+    expect(AIBOTS_SWR_CONFIG.refreshWhenHidden).toBe(false)
   })
 
   it('passes through SWR data', () => {
@@ -25,6 +27,12 @@ describe('useAibots', () => {
 
 describe('useAibotsEnabled', () => {
   afterEach(() => vi.clearAllMocks())
+
+  it('uses the SAME /aibots key + shared config as useAibots (SWR dedupes, no conflicting options)', () => {
+    vi.mocked(useSWR).mockReturnValue({ data: { enabled: true } } as never)
+    renderHook(() => useAibotsEnabled())
+    expect(useSWR).toHaveBeenCalledWith('/aibots', AIBOTS_SWR_CONFIG)
+  })
 
   it('is strict: only true when enabled===true', () => {
     vi.mocked(useSWR).mockReturnValue({ data: { enabled: true } } as never)
