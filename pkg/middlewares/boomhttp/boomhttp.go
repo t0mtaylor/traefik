@@ -52,7 +52,10 @@ type boomHTTP struct {
 	name      string
 	quality   int
 	minLength int
-	types     []string
+	// accountBackendBoom also accounts (and correctly delivers) a BOOM body a backend already
+	// emitted, even when the client did not advertise Accept-Encoding: boom. See dynamic.BoomHTTP.
+	accountBackendBoom bool
+	types              []string
 
 	st       store
 	node     string
@@ -77,12 +80,13 @@ func New(ctx context.Context, next http.Handler, config dynamic.BoomHTTP, name s
 	}
 
 	m := &boomHTTP{
-		next:      next,
-		name:      name,
-		quality:   config.Quality,
-		minLength: config.MinLength,
-		types:     config.Types,
-		node:      resolveNode(config.Node),
+		next:               next,
+		name:               name,
+		quality:            config.Quality,
+		minLength:          config.MinLength,
+		accountBackendBoom: config.AccountBackendBoom,
+		types:              config.Types,
+		node:               resolveNode(config.Node),
 	}
 	m.savinKey = prefix + m.node
 
@@ -108,17 +112,20 @@ func resolveNode(configured string) string {
 	return "unknown"
 }
 
-// ServeHTTP implements http.Handler. When the client advertises boom support it buffers and
-// compresses; otherwise it is a transparent pass-through.
+// ServeHTTP implements http.Handler. It buffers and inspects the response when the client
+// advertises boom support, or when accountBackendBoom is set (to also catch a BOOM body a backend
+// emitted); otherwise it is a transparent pass-through.
 func (m *boomHTTP) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
-	if !acceptsBoom(req) {
+	accepts := acceptsBoom(req)
+	if !accepts && !m.accountBackendBoom {
 		m.next.ServeHTTP(rw, req)
 		return
 	}
 	wrapper := &responseWriter{
-		ResponseWriter: rw,
-		m:              m,
-		buf:            &bytes.Buffer{},
+		ResponseWriter:    rw,
+		m:                 m,
+		buf:               &bytes.Buffer{},
+		clientAcceptsBoom: accepts,
 	}
 	m.next.ServeHTTP(wrapper, req)
 	wrapper.finish()
@@ -181,11 +188,12 @@ func (m *boomHTTP) publishSavings(ctx context.Context) {
 type responseWriter struct {
 	http.ResponseWriter
 
-	m           *boomHTTP
-	buf         *bytes.Buffer
-	statusCode  int
-	contentType string
-	wroteHeader bool
+	m                 *boomHTTP
+	buf               *bytes.Buffer
+	statusCode        int
+	contentType       string
+	wroteHeader       bool
+	clientAcceptsBoom bool
 }
 
 func (w *responseWriter) WriteHeader(statusCode int) {
@@ -211,6 +219,42 @@ func (w *responseWriter) finish() {
 	}
 	body := w.buf.Bytes()
 	origSize := len(body)
+
+	// Backend-emitted BOOM accounting: if the backend already produced a BOOM body (magic bytes),
+	// account its savings here (JSON counterfactual vs actual BOOM) EXACTLY ONCE and never
+	// re-encode it. This branch returns before the encode+AddHTTPSavings path below, so a given
+	// response is counted at most once.
+	if boom.IsValidBoom(body) {
+		if v, derr := boom.Decode(body); derr == nil {
+			if jsonOut, jerr := json.Marshal(v); jerr == nil {
+				boomcodec.AddHTTPSavings(len(jsonOut), origSize) // JSON counterfactual vs actual BOOM — count ONCE
+				if !w.clientAcceptsBoom {
+					// client can't read BOOM -> deliver the decoded JSON
+					h := w.Header()
+					h.Del("Content-Encoding")
+					h.Set("Content-Type", "application/json")
+					h.Set("Content-Length", strconv.Itoa(len(jsonOut)))
+					w.ResponseWriter.WriteHeader(w.statusCode)
+					_, _ = w.ResponseWriter.Write(jsonOut)
+					return
+				}
+			}
+		}
+		// client accepts BOOM (or decode/marshal failed) -> forward the BOOM body as-is
+		h := w.Header()
+		h.Set("Content-Encoding", "boom")
+		h.Set("Vary", "Accept-Encoding")
+		w.passthrough(body)
+		return
+	}
+
+	// Body is NOT already BOOM. If we only buffered to inspect for a backend BOOM body (the client
+	// did not ask for BOOM), pass the ORIGINAL through unchanged — never hand a non-boom client a
+	// re-encoded BOOM body.
+	if !w.clientAcceptsBoom {
+		w.passthrough(body)
+		return
+	}
 
 	// Not eligible — pass through byte-for-byte.
 	if origSize < w.m.minLength || !w.isCompressibleType() {

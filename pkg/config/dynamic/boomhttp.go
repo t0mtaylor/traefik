@@ -48,6 +48,15 @@ type BoomHTTP struct {
 	// Types lists the MIME types eligible for compression (substring match on Content-Type).
 	Types []string `json:"types,omitempty" toml:"types,omitempty" yaml:"types,omitempty"`
 
+	// AccountBackendBoom, when true, makes the middleware also account savings for a response a
+	// BACKEND service already emitted as application/boom, even when the client did NOT advertise
+	// Accept-Encoding: boom. The response is buffered and, if its body is already BOOM (magic
+	// bytes), the JSON-counterfactual-vs-actual-BOOM byte delta is folded into the /api/boom
+	// savings counters exactly once. A client that cannot read BOOM is served the decoded JSON; a
+	// client that can is forwarded the BOOM body byte-for-byte. Default false (zero value): the
+	// middleware then only counts the client->Traefik direction, as before.
+	AccountBackendBoom bool `json:"accountBackendBoom,omitempty" toml:"accountBackendBoom,omitempty" yaml:"accountBackendBoom,omitempty" export:"true"`
+
 	// ValkeyAddr is a single-node valkey host:port for publishing per-node savings (optional).
 	ValkeyAddr string `json:"valkeyAddr,omitempty" toml:"valkeyAddr,omitempty" yaml:"valkeyAddr,omitempty"`
 	// ValkeySentinels is the list of sentinel host:port endpoints for an HA deployment.

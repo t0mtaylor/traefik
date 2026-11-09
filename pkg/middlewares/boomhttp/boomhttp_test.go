@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	boom "github.com/t0mtaylor/boom-format/plugins/go/boom"
+	"github.com/traefik/traefik/v3/pkg/boomcodec"
 	"github.com/traefik/traefik/v3/pkg/config/dynamic"
 )
 
@@ -158,5 +159,196 @@ func TestNoBoomHintPassthrough(t *testing.T) {
 	}
 	if len(rec.Body.Bytes()) != len(body) {
 		t.Fatal("body altered without boom hint")
+	}
+}
+
+// newTestMiddlewareCfg is like newTestMiddleware but lets a test tweak the config (e.g. set
+// AccountBackendBoom) before New() builds the middleware.
+func newTestMiddlewareCfg(t *testing.T, next http.Handler, mutate func(*dynamic.BoomHTTP)) http.Handler {
+	t.Helper()
+	cfg := dynamic.BoomHTTP{}
+	cfg.SetDefaults()
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	h, err := New(context.Background(), next, cfg, "test-boom")
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return h
+}
+
+// backendBoomBody builds a BOOM body as a backend service (e.g. betaradio) would emit it, and
+// returns it alongside the JSON counterfactual (json.Marshal of boom.Decode) the middleware uses
+// for accounting and non-boom-client delivery.
+func backendBoomBody(t *testing.T) (boomBody, jsonCounter []byte, orig map[string]any) {
+	t.Helper()
+	orig = map[string]any{
+		"id":       "42",
+		"name":     "betaradio",
+		"category": "streams",
+		"status":   "live",
+	}
+	b, err := boom.Encode(orig)
+	if err != nil {
+		t.Fatalf("boom.Encode fixture: %v", err)
+	}
+	if !boom.IsValidBoom(b) {
+		t.Fatal("fixture is not valid BOOM")
+	}
+	decoded, err := boom.Decode(b)
+	if err != nil {
+		t.Fatalf("boom.Decode fixture: %v", err)
+	}
+	jc, err := json.Marshal(decoded)
+	if err != nil {
+		t.Fatalf("marshal counterfactual: %v", err)
+	}
+	return b, jc, orig
+}
+
+// TestBackendBoomAccountedNonBoomClient: backend emits a BOOM body, the client did NOT ask for
+// BOOM, and AccountBackendBoom=true. The savings must be counted exactly once and the non-boom
+// client must receive the decoded JSON (no Content-Encoding: boom).
+func TestBackendBoomAccountedNonBoomClient(t *testing.T) {
+	boomBody, jsonCounter, orig := backendBoomBody(t)
+	next := http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+		rw.Header().Set("Content-Type", "application/boom")
+		rw.Header().Set("Content-Encoding", "boom")
+		rw.WriteHeader(http.StatusOK)
+		_, _ = rw.Write(boomBody)
+	})
+	h := newTestMiddlewareCfg(t, next, func(c *dynamic.BoomHTTP) { c.AccountBackendBoom = true })
+
+	j0, b0, p0 := boomcodec.Savings()
+	req := httptest.NewRequest(http.MethodGet, "/feed", nil) // no Accept-Encoding: boom
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	j1, b1, p1 := boomcodec.Savings()
+
+	if p1-p0 != 1 {
+		t.Fatalf("payloads delta = %d, want 1", p1-p0)
+	}
+	if b1-b0 != uint64(len(boomBody)) {
+		t.Fatalf("boomBytes delta = %d, want %d (len boom body)", b1-b0, len(boomBody))
+	}
+	if j1-j0 != uint64(len(jsonCounter)) {
+		t.Fatalf("jsonBytes delta = %d, want %d (len json counterfactual)", j1-j0, len(jsonCounter))
+	}
+
+	res := rec.Result()
+	if ce := res.Header.Get("Content-Encoding"); ce == "boom" {
+		t.Fatalf("Content-Encoding boom served to a non-boom client")
+	}
+	if ct := res.Header.Get("Content-Type"); ct != "application/json" {
+		t.Fatalf("Content-Type = %q, want application/json", ct)
+	}
+	if got := rec.Body.Bytes(); string(got) != string(jsonCounter) {
+		t.Fatalf("served body = %q, want JSON counterfactual %q", got, jsonCounter)
+	}
+	// Body is valid JSON decoding back to the original map.
+	var gotMap map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &gotMap); err != nil {
+		t.Fatalf("served body is not valid JSON: %v", err)
+	}
+	wantJSON, _ := json.Marshal(orig)
+	gotJSON, _ := json.Marshal(gotMap)
+	if string(wantJSON) != string(gotJSON) {
+		t.Fatalf("decoded JSON = %s, want %s", gotJSON, wantJSON)
+	}
+}
+
+// TestBackendBoomForwardedBoomClient: backend emits a BOOM body and the client DOES advertise
+// Accept-Encoding: boom. The body is forwarded byte-identical with Content-Encoding: boom and is
+// counted exactly once.
+func TestBackendBoomForwardedBoomClient(t *testing.T) {
+	boomBody, jsonCounter, _ := backendBoomBody(t)
+	next := http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+		rw.Header().Set("Content-Type", "application/boom")
+		rw.Header().Set("Content-Encoding", "boom")
+		rw.WriteHeader(http.StatusOK)
+		_, _ = rw.Write(boomBody)
+	})
+	h := newTestMiddlewareCfg(t, next, func(c *dynamic.BoomHTTP) { c.AccountBackendBoom = true })
+
+	j0, b0, p0 := boomcodec.Savings()
+	req := httptest.NewRequest(http.MethodGet, "/feed", nil)
+	req.Header.Set("Accept-Encoding", "boom")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	j1, b1, p1 := boomcodec.Savings()
+
+	if p1-p0 != 1 {
+		t.Fatalf("payloads delta = %d, want 1 (count exactly once)", p1-p0)
+	}
+	if b1-b0 != uint64(len(boomBody)) {
+		t.Fatalf("boomBytes delta = %d, want %d", b1-b0, len(boomBody))
+	}
+	if j1-j0 != uint64(len(jsonCounter)) {
+		t.Fatalf("jsonBytes delta = %d, want %d", j1-j0, len(jsonCounter))
+	}
+
+	res := rec.Result()
+	if ce := res.Header.Get("Content-Encoding"); ce != "boom" {
+		t.Fatalf("Content-Encoding = %q, want boom", ce)
+	}
+	if got := rec.Body.Bytes(); string(got) != string(boomBody) {
+		t.Fatalf("forwarded body not byte-identical to backend BOOM body")
+	}
+}
+
+// TestBackendBoomNotAccountedWhenDisabled: backend emits a BOOM body, client does NOT ask, and
+// AccountBackendBoom is false (default). It is a pure pass-through and is NOT counted.
+func TestBackendBoomNotAccountedWhenDisabled(t *testing.T) {
+	boomBody, _, _ := backendBoomBody(t)
+	next := http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+		rw.Header().Set("Content-Type", "application/boom")
+		rw.Header().Set("Content-Encoding", "boom")
+		rw.WriteHeader(http.StatusOK)
+		_, _ = rw.Write(boomBody)
+	})
+	h := newTestMiddleware(t, next) // AccountBackendBoom defaults false
+
+	j0, b0, p0 := boomcodec.Savings()
+	req := httptest.NewRequest(http.MethodGet, "/feed", nil) // no Accept-Encoding: boom
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	j1, b1, p1 := boomcodec.Savings()
+
+	if p1-p0 != 0 || b1-b0 != 0 || j1-j0 != 0 {
+		t.Fatalf("savings moved while disabled: dpayloads=%d dboom=%d djson=%d", p1-p0, b1-b0, j1-j0)
+	}
+	if got := rec.Body.Bytes(); string(got) != string(boomBody) {
+		t.Fatalf("body altered on pure pass-through")
+	}
+}
+
+// TestPlaintextJSONPassthroughWhenAccountingNotAsked: a plaintext JSON body with
+// AccountBackendBoom=true but the client not asking for BOOM is passed through unchanged (never
+// re-encoded to BOOM) and is not counted.
+func TestPlaintextJSONPassthroughWhenAccountingNotAsked(t *testing.T) {
+	body := eligibleJSONBody(t) // plaintext JSON, > MinLength
+	next := http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+		rw.Header().Set("Content-Type", "application/json")
+		rw.WriteHeader(http.StatusOK)
+		_, _ = rw.Write(body)
+	})
+	h := newTestMiddlewareCfg(t, next, func(c *dynamic.BoomHTTP) { c.AccountBackendBoom = true })
+
+	j0, b0, p0 := boomcodec.Savings()
+	req := httptest.NewRequest(http.MethodGet, "/data", nil) // no Accept-Encoding: boom
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	j1, b1, p1 := boomcodec.Savings()
+
+	if p1-p0 != 0 || b1-b0 != 0 || j1-j0 != 0 {
+		t.Fatalf("savings moved on a plaintext passthrough: dpayloads=%d dboom=%d djson=%d", p1-p0, b1-b0, j1-j0)
+	}
+	res := rec.Result()
+	if ce := res.Header.Get("Content-Encoding"); ce == "boom" {
+		t.Fatalf("plaintext JSON re-encoded to BOOM for a non-boom client")
+	}
+	if got := rec.Body.Bytes(); string(got) != string(body) {
+		t.Fatalf("plaintext body altered on passthrough")
 	}
 }
