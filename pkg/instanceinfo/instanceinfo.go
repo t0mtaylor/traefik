@@ -82,7 +82,12 @@ func Tier() string {
 }
 
 // Version returns the traefik build version.
-func Version() string { return version.Version }
+func Version() string {
+	if version.Build != "" {
+		return version.Version + "-tt-" + version.Build
+	}
+	return version.Version
+}
 
 // Get returns the full identity of this process.
 func Get() ServedBy {

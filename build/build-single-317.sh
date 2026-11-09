@@ -20,7 +20,7 @@ echo "--- go binary ---"
 docker run --rm -v /root/traefik-fork:/w -v /root/.gocache-traefik:/gocache -w /w \
   -e GOOS=linux -e GOARCH=amd64 -e CGO_ENABLED=0 -e GOTOOLCHAIN=local \
   -e GOCACHE=/gocache -e GOMODCACHE=/gocache/mod golang:1.27 \
-  go build -ldflags "-s -w -X github.com/traefik/traefik/v3/pkg/version.Version=${VER} -X github.com/traefik/traefik/v3/pkg/version.Codename=cheddar -X github.com/traefik/traefik/v3/pkg/version.BuildDate=${DATE}" \
+  go build -ldflags "-s -w -X github.com/traefik/traefik/v3/pkg/version.Version=${VER} -X github.com/traefik/traefik/v3/pkg/version.Codename=cheddar -X github.com/traefik/traefik/v3/pkg/version.BuildDate=${DATE} -X github.com/traefik/traefik/v3/pkg/version.Build=${SHA}" \
   -o dist/linux/amd64/traefik ./cmd/traefik || { echo "GOBUILD_FAIL" | tee -a "$RESULT"; exit 1; }
 file dist/linux/amd64/traefik
 echo "--- image + push ---"

@@ -19,6 +19,8 @@ var (
 	Codename = "cheddar" // beta cheese
 	// BuildDate holds the build date of traefik.
 	BuildDate = "I don't remember exactly"
+	// Build holds the git short SHA of this build (tt fork).
+	Build = ""
 	// StartDate holds the start date of traefik.
 	StartDate = time.Now()
 	// DisableDashboardAd disables ad in the dashboard.
