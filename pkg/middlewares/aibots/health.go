@@ -83,7 +83,7 @@ func (a *aiBots) publishHealth(ctx context.Context) {
 		AuthConfigured: a.authConfigured,
 		DB:             a.valkeyDB,
 	}
-	b, err := boomcodec.Marshal(h)
+	b, err := boomcodec.MarshalWire(h)
 	if err != nil {
 		return
 	}
