@@ -1,0 +1,55 @@
+# Example dynamic configuration for the "AI Bots monitor" middleware (fork-only).
+#
+# Two middlewares:
+#   - ai-bots        : MONITOR (observe-only) everywhere — attach to the shared/web entry chain.
+#   - ai-bots-block  : BLOCK   — attach only to the mailu router (answer declared AI crawlers 403).
+#
+# The hot path never touches valkey; the valkey block below is used only by the background stats
+# mirror + health heartbeat that feed the /api/aibots dashboard. The embedded list is always the
+# fallback, so listURL is optional.
+
+http:
+  middlewares:
+
+    ai-bots:
+      aiBots:
+        mode: monitor                 # default; observe-only, never blocks. nil also ⇒ monitor.
+        matchReferer: true            # also record AI-product referrals (advisory, never blocks)
+        matchOrigin: true
+        # categories: []              # empty ⇒ act on all derived categories
+        # tokens: []                  # empty ⇒ all tokens in the list
+        allowList:                    # bots you choose NOT to act on
+          - Googlebot
+        statsPrefix: "aibots:stats:"
+        listURL: "https://raw.githubusercontent.com/ai-robots-txt/ai.robots.txt/main/robots.json"
+        refreshInterval: 24h
+        valkeyAddr: "ttdf-valkey-master:6379"
+        # valkeySentinels: ["sentinel-0:26379","sentinel-1:26379","sentinel-2:26379"]
+        # valkeyMaster: "mymaster"
+        # valkeyPassword: "…"         # loggable:false — never serialised into the dashboard
+        valkeyDB: 0
+
+    ai-bots-block:
+      aiBots:
+        mode: block                   # enforce: matched AI bots get BlockStatus
+        blockStatus: 403
+        statsPrefix: "aibots:stats:"
+        valkeyAddr: "ttdf-valkey-master:6379"
+        valkeyDB: 0
+
+  routers:
+    # Fleet-wide: monitor on the shared web router chain.
+    web-secure:
+      rule: "HostRegexp(`.+`)"
+      entryPoints: [websecure]
+      middlewares:
+        - ai-bots
+      service: your-service
+
+    # Mailu: block declared AI crawlers.
+    mailu:
+      rule: "Host(`mail.example.com`)"
+      entryPoints: [websecure]
+      middlewares:
+        - ai-bots-block
+      service: mailu

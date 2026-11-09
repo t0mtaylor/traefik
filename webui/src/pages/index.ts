@@ -6,5 +6,6 @@ import * as UDPPages from './udp'
 export { Dashboard } from './dashboard/Dashboard'
 export { Waf } from './waf'
 export { Boom } from './boom'
+export { AIBots } from './aibots'
 export { NotFound } from './NotFound'
 export { HTTPPages, TCPPages, UDPPages, CertificatesPages }

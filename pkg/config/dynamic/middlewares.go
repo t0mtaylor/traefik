@@ -49,6 +49,7 @@ type Middleware struct {
 	GrpcWeb           *GrpcWeb           `json:"grpcWeb,omitempty" toml:"grpcWeb,omitempty" yaml:"grpcWeb,omitempty" export:"true"`
 	WafQueue          *WafQueue          `json:"wafQueue,omitempty" toml:"wafQueue,omitempty" yaml:"wafQueue,omitempty" export:"true"`
 	BoomHTTP          *BoomHTTP          `json:"boomHttp,omitempty" toml:"boomHttp,omitempty" yaml:"boomHttp,omitempty" export:"true"`
+	AIBots            *AIBots            `json:"aiBots,omitempty" toml:"aiBots,omitempty" yaml:"aiBots,omitempty" export:"true"`
 
 	Plugin map[string]PluginConf `json:"plugin,omitempty" toml:"plugin,omitempty" yaml:"plugin,omitempty" export:"true"`
 

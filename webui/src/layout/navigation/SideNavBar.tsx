@@ -26,6 +26,7 @@ import { PluginsIcon } from 'components/icons/PluginsIcon'
 import InstanceBadge from 'components/InstanceBadge'
 import TooltipText from 'components/TooltipText'
 import { VersionContext } from 'contexts/version'
+import { useAibotsEnabled } from 'hooks/use-aibots'
 import { useBoomEnabled } from 'hooks/use-boom'
 import useTotals from 'hooks/use-overview-totals'
 import { useWafEnabled } from 'hooks/use-waf'
@@ -148,6 +149,7 @@ export const SideNav = ({
   const isSmallAndResponsive = useMemo(() => isSmallScreen && isResponsive, [isResponsive, isSmallScreen])
   const wafEnabled = useWafEnabled()
   const boomEnabled = useBoomEnabled()
+  const aibotsEnabled = useAibotsEnabled()
 
   // Item-level nav gate: a route item is hidden until its backing feature is enabled on THIS
   // traefik instance (strict: unknown -> hidden), so a tab never flashes on an instance that has
@@ -156,12 +158,13 @@ export const SideNav = ({
     const isItemEnabled = (route: Route): boolean => {
       if (route.path === '/waf') return wafEnabled
       if (route.path === '/boom') return boomEnabled
+      if (route.path === '/aibots') return aibotsEnabled
       return true
     }
     return ROUTES.map((section) => ({ ...section, items: section.items.filter(isItemEnabled) })).filter(
       (section) => section.items.length > 0,
     )
-  }, [wafEnabled, boomEnabled])
+  }, [wafEnabled, boomEnabled, aibotsEnabled])
 
   const totalValueByPath = useMemo<{ [key: string]: number }>(
     () => ({
