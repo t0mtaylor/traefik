@@ -241,6 +241,8 @@ type WAFResponse struct {
 	Worker wafWorkerInfo `json:"worker"`
 	// ServedBy identifies the container/node/version that answered THIS request.
 	ServedBy instanceinfo.ServedBy `json:"servedBy"`
+	// Usage maps each wafQueue middleware name -> the routers that apply it (config-derived).
+	Usage map[string][]MiddlewareUsage `json:"usage"`
 }
 
 // getWAF serves GET /api/waf. Read-only, auth-gated (inherits the API router middleware),
@@ -281,6 +283,7 @@ func (h *Handler) getWAF(rw http.ResponseWriter, request *http.Request) {
 	resp.Connection = map[string]*wafConnHealth{}
 	resp.ConnectionAgg = wafConnHealth{State: "down", BreakerState: "unknown"}
 	resp.Worker = wafWorkerInfo{Group: conn.group, State: "down"}
+	resp.Usage = selectUsage(h.middlewareUsage(), h.wafMiddlewareNames())
 
 	reader := h.wafResolveReader(conn)
 	if reader == nil {
@@ -906,3 +909,18 @@ func (r *valkeyWAFReader) Close() error { return r.c.Close() }
 
 // ensure the valkey reader satisfies the interface.
 var _ wafReader = (*valkeyWAFReader)(nil)
+
+// wafMiddlewareNames returns the fully-qualified names of every WafQueue middleware configured on
+// this instance, for the usage map.
+func (h *Handler) wafMiddlewareNames() []string {
+	var names []string
+	if h.runtimeConfiguration == nil {
+		return names
+	}
+	for name, mi := range h.runtimeConfiguration.Middlewares {
+		if mi != nil && mi.Middleware != nil && mi.Middleware.WafQueue != nil {
+			names = append(names, name)
+		}
+	}
+	return names
+}

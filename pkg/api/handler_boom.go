@@ -66,6 +66,8 @@ type BOOMResponse struct {
 	Nodes      map[string]*boomNode `json:"nodes"`
 	// ServedBy identifies the container/node/version that answered THIS request.
 	ServedBy instanceinfo.ServedBy `json:"servedBy"`
+	// Usage maps each boomHttp middleware name -> the routers that apply it (config-derived).
+	Usage map[string][]MiddlewareUsage `json:"usage"`
 }
 
 // boomReader is the minimal read-only valkey surface /api/boom needs (an interface so the test
@@ -105,6 +107,7 @@ func (h *Handler) getBOOM(rw http.ResponseWriter, request *http.Request) {
 		Nodes:     map[string]*boomNode{},
 		ServedBy:  id,
 	}
+	resp.Usage = selectUsage(h.middlewareUsage(), h.boomMiddlewareNames())
 
 	reader := h.boomResolveReader(conn)
 	if reader != nil {
@@ -327,3 +330,18 @@ func (r *valkeyBoomReader) Close() error { return r.c.Close() }
 
 // ensure the valkey reader satisfies the interface.
 var _ boomReader = (*valkeyBoomReader)(nil)
+
+// boomMiddlewareNames returns the fully-qualified names of every BoomHTTP middleware configured on
+// this instance, for the usage map.
+func (h *Handler) boomMiddlewareNames() []string {
+	var names []string
+	if h.runtimeConfiguration == nil {
+		return names
+	}
+	for name, mi := range h.runtimeConfiguration.Middlewares {
+		if mi != nil && mi.Middleware != nil && mi.Middleware.BoomHTTP != nil {
+			names = append(names, name)
+		}
+	}
+	return names
+}

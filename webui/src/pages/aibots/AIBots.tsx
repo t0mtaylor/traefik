@@ -1,6 +1,7 @@
 import { Badge, Box, Card, Flex, Grid, H2, Text, Tooltip } from '@traefik-labs/faency'
 import { ReactNode, useMemo } from 'react'
 
+import { MiddlewareUsageList } from 'components/MiddlewareUsage'
 import ServedByLine from 'components/ServedByLine'
 import useAibots, {
   AibotsCategory,
@@ -305,38 +306,52 @@ const mwModeStyle = (mode: string): { variant?: 'red' | 'orange'; label: string 
       ? { variant: 'orange', label: 'MONITOR' }
       : { variant: undefined, label: (mode || 'unknown').toUpperCase() }
 
-// MiddlewaresPanel lists EVERY aibots middleware (monitor AND block) with its own live mode +
-// provenance. Previously the monitor and block middlewares shared one health key and the view was
-// "stuck on monitor"; now each is tracked independently.
-const MiddlewaresPanel = ({ middlewares }: { middlewares?: AibotsMiddleware[] }) => {
-  if (!middlewares || middlewares.length === 0) return null
+// MiddlewaresPanel groups by middleware name (usage shown ONCE per name, not per node): each card
+// shows the middleware's live mode, the per-node heartbeat rows as sub-detail, and an "Applied to"
+// list of the routers that use it. Monitor and block are tracked separately, each with its mode.
+const MiddlewaresPanel = ({
+  middlewares,
+  usage,
+}: {
+  middlewares?: AibotsMiddleware[]
+  usage?: Record<string, API.MiddlewareUsage[]>
+}) => {
+  const names = Array.from(
+    new Set([...(middlewares || []).map((m) => m.middleware), ...Object.keys(usage || {})].filter(Boolean)),
+  ).sort()
+  if (names.length === 0) return null
   return (
     <Flex direction="column" gap={2} data-testid="aibots-middlewares">
       <H2 css={{ fontSize: '$5', color: '$headingDefault' }}>Middlewares</H2>
       <Text css={{ color: '$grayBlue9', fontSize: '$2' }}>
-        Every aibots middleware on this instance with its live mode. The monitor and block middlewares are tracked
-        separately (each publishes its own heartbeat), so both are shown here with their real mode.
+        Each aibots middleware on this instance with its live mode, the nodes reporting it, and where it is applied.
+        The monitor and block middlewares are tracked separately, so both show their real mode.
       </Text>
-      <Grid css={{ gridTemplateColumns: autoGrid(260), gap: '$3' }}>
-        {middlewares.map((mw, i) => {
-          const st = mwModeStyle(mw.mode)
+      <Grid css={{ gridTemplateColumns: autoGrid(320), gap: '$3' }}>
+        {names.map((name) => {
+          const rows = (middlewares || []).filter((m) => m.middleware === name)
+          const mode = rows.find((r) => r.mode)?.mode || ''
+          const st = mwModeStyle(mode)
           return (
-            <Card key={`${mw.node}-${mw.middleware}-${i}`} css={{ p: '$3', minWidth: 0 }} data-testid={`aibots-mw-${mw.middleware}`}>
+            <Card key={name} css={{ p: '$3', minWidth: 0 }} data-testid={`aibots-mw-${name}`}>
               <Flex direction="column" gap={2} css={{ minWidth: 0 }}>
                 <Flex align="center" justify="between" css={{ gap: '$2' }}>
                   <Text css={{ fontFamily: 'monospace', fontWeight: '$semiBold', color: '$hiContrast', wordBreak: 'break-all' }}>
-                    {mw.middleware || '\u2014'}
+                    {name || '\u2014'}
                   </Text>
                   <Badge variant={st.variant}>{st.label}</Badge>
                 </Flex>
-                <Flex align="center" css={{ gap: '$2', flexWrap: 'wrap' }}>
-                  <StatusDot state={mw.state} />
-                  <Text css={{ color: '$grayBlue9', fontSize: '$1' }}>
-                    {mw.state}
-                    {mw.heartbeatMs ? ` \u00b7 ${ago(mw.heartbeatMs)}` : ''}
-                  </Text>
-                </Flex>
-                <Provenance nodeName={mw.nodeName} container={mw.container} version={mw.version} />
+                {rows.map((r, i) => (
+                  <Flex key={`${r.node}-${i}`} align="center" css={{ gap: '$2', flexWrap: 'wrap' }} data-testid="aibots-mw-node">
+                    <StatusDot state={r.state} />
+                    <Text css={{ color: '$grayBlue9', fontSize: '$1' }}>
+                      {r.nodeName || r.node}
+                      {r.heartbeatMs ? ` \u00b7 ${ago(r.heartbeatMs)}` : ''}
+                    </Text>
+                    <Provenance nodeName={undefined} container={r.container} version={r.version} />
+                  </Flex>
+                ))}
+                <MiddlewareUsageList usage={usage?.[name]} />
               </Flex>
             </Card>
           )
@@ -383,7 +398,7 @@ export const AIBotsView = ({ data }: { data: AibotsResponse }) => {
         </Grid>
       </Flex>
 
-      <MiddlewaresPanel middlewares={data.middlewares} />
+      <MiddlewaresPanel middlewares={data.middlewares} usage={data.usage} />
 
       <Flex direction="column" gap={2}>
         <H2 css={{ fontSize: '$5', color: '$headingDefault' }}>Totals (swarm-wide)</H2>

@@ -1,6 +1,7 @@
 import { Badge, Box, Card, Flex, Grid, H2, Text } from '@traefik-labs/faency'
 import { ReactNode, useMemo } from 'react'
 
+import { MiddlewareUsagePanel } from 'components/MiddlewareUsage'
 import ServedByLine from 'components/ServedByLine'
 import useBoom, { BoomNode, BoomResponse } from 'hooks/use-boom'
 import PageTitle from 'layout/PageTitle'
@@ -201,6 +202,8 @@ export const BoomView = ({ data }: { data: BoomResponse }) => {
           </Grid>
         )}
       </Flex>
+
+      <MiddlewareUsagePanel usage={data.usage} testid="boom-middlewares" />
 
       <Flex direction="column" gap={2}>
         <H2 css={{ fontSize: '$5', color: '$headingDefault' }}>Proof: measured BOOM vs JSON</H2>

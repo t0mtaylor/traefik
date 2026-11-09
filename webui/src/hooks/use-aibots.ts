@@ -83,6 +83,8 @@ export type AibotsResponse = {
   middlewares?: AibotsMiddleware[]
   // The container/node/version that answered this request.
   servedBy?: API.ServedBy
+  // usage maps each middleware name -> the routers that apply it (where it is used).
+  usage?: Record<string, API.MiddlewareUsage[]>
 }
 
 // Poll interval for the live AI bots view.

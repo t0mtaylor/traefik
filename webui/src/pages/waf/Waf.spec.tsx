@@ -93,11 +93,27 @@ const sample: WafResponse = {
     processed24h: 28000,
   },
   servedBy: { node: 'mx01', nodeName: 'mx01', tier: 'ext', container: 'c0ffee123456', version: 'v3.7.17' },
+  usage: {
+    'waf@file': [
+      { router: 'edge-https@file', protocol: 'http', entryPoints: ['https'], tls: true, rule: 'Host(`edge.example`)', service: 'edge', status: 'enabled' },
+      { router: 'smtp-rtr@file', protocol: 'tcp', entryPoints: ['smtp'], tls: false, rule: 'HostSNI(`*`)', service: 'mail', status: 'enabled' },
+    ],
+  },
 }
 
 afterEach(() => vi.clearAllMocks())
 
 describe('<Waf />', () => {
+  it('shows the middleware usage panel with HTTPS and TCP entrypoint badges', () => {
+    vi.mocked(useWaf).mockReturnValue({ data: sample, error: undefined, isLoading: false })
+    const { getByTestId } = renderWithProviders(<Waf />)
+    const panel = getByTestId('waf-middlewares')
+    expect(panel).toHaveTextContent('edge')
+    expect(panel).toHaveTextContent('HTTPS')
+    expect(panel).toHaveTextContent('TCP')
+    expect(getByTestId('mw-usage-card-waf@file')).toBeInTheDocument()
+  })
+
   it('shows served-by provenance and per-node container identity', () => {
     vi.mocked(useWaf).mockReturnValue({ data: sample, error: undefined, isLoading: false })
     const { getByTestId } = renderWithProviders(<Waf />)

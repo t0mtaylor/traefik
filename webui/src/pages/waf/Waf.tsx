@@ -1,6 +1,7 @@
 import { Badge, Box, Card, Flex, Grid, H2, Text, Tooltip } from '@traefik-labs/faency'
 import { ReactNode, useMemo } from 'react'
 
+import { MiddlewareUsagePanel } from 'components/MiddlewareUsage'
 import ServedByLine from 'components/ServedByLine'
 import useWaf, { WafBan, WafConfig, WafConnHealth, WafNode, WafResponse, WafWorker } from 'hooks/use-waf'
 import PageTitle from 'layout/PageTitle'
@@ -418,6 +419,8 @@ export const WafView = ({ data }: { data: WafResponse }) => {
           <ConfigPanel config={data.config} worker={data.worker} />
         </Grid>
       </Flex>
+
+      <MiddlewareUsagePanel usage={data.usage} testid="waf-middlewares" />
 
       <Flex direction="column" gap={2}>
         <H2 css={{ fontSize: '$5', color: '$headingDefault' }}>Pipeline health</H2>

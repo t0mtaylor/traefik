@@ -265,6 +265,48 @@ func TestGetAIBots_PerMiddlewareModesAndServedBy(t *testing.T) {
 	assert.NotEmpty(t, out.ServedBy.NodeName)
 }
 
+// TestGetAIBots_UsageMapping checks the additive usage map is served: a router referencing the
+// aibots middleware shows up under it with the right protocol/tls/entryPoints.
+func TestGetAIBots_UsageMapping(t *testing.T) {
+	t.Setenv("AIBOTS_VALKEY_ADDR", "")
+	t.Setenv("AIBOTS_VALKEY_SENTINELS", "")
+	mode := "monitor"
+	rtConf := &runtime.Configuration{
+		Middlewares: map[string]*runtime.MiddlewareInfo{
+			"ai-bots@file": {Middleware: &dynamic.Middleware{AIBots: &dynamic.AIBots{ValkeyAddr: "ttdf-valkey-master:6379", Mode: &mode}}},
+		},
+		Routers: map[string]*runtime.RouterInfo{
+			"web-https@file": {
+				Router: &dynamic.Router{
+					EntryPoints: []string{"https"},
+					Middlewares: []string{"ai-bots@file"},
+					Service:     "web",
+					Rule:        "Host(`a.example`)",
+					TLS:         &dynamic.RouterTLSConfig{},
+				},
+				Status: runtime.StatusEnabled,
+			},
+		},
+	}
+	h := New(static.Configuration{API: &static.API{}, Global: &static.Global{}}, rtConf)
+	h.aibotsStore = &mockAIBotsReader{nodes: map[string]*aibotsNode{}}
+	server := httptest.NewServer(h.createRouter())
+	defer server.Close()
+
+	resp, err := http.Get(server.URL + "/api/aibots")
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	var out AIBotsResponse
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&out))
+
+	require.Contains(t, out.Usage, "ai-bots@file")
+	require.Len(t, out.Usage["ai-bots@file"], 1)
+	assert.Equal(t, "http", out.Usage["ai-bots@file"][0].Protocol)
+	assert.True(t, out.Usage["ai-bots@file"][0].TLS)
+	assert.Equal(t, []string{"https"}, out.Usage["ai-bots@file"][0].EntryPoints)
+	assert.Equal(t, "web-https@file", out.Usage["ai-bots@file"][0].Router)
+}
+
 func TestGetAIBots_StaleHeartbeatIsDown(t *testing.T) {
 	old := time.Now().UnixMilli() - 120000
 	hb, _ := boomcodec.Marshal(map[string]any{"node": "mx01", "ts": old, "mode": "monitor"})

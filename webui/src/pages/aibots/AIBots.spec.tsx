@@ -42,11 +42,30 @@ const sample: AibotsResponse = {
     { middleware: 'ai-bots-block', node: 'mx01', nodeName: 'mx01', container: 'c0ffee123456', version: 'v3.7.17', mode: 'block', state: 'connected', heartbeatMs: Date.now() - 1000, stale: false },
   ],
   servedBy: { node: 'mx01', nodeName: 'mx01', tier: 'ext', container: 'c0ffee123456', version: 'v3.7.17' },
+  usage: {
+    'ai-bots': [
+      { router: 'web-https@file', protocol: 'http', entryPoints: ['https'], tls: true, rule: 'Host(`a.example`)', service: 'web', status: 'enabled' },
+    ],
+    'ai-bots-block': [],
+  },
 }
 
 afterEach(() => vi.clearAllMocks())
 
 describe('<AIBots />', () => {
+  it('groups each middleware once and shows where it is applied (entrypoint badge + empty state)', () => {
+    vi.mocked(useAibots).mockReturnValue({ data: sample, error: undefined, isLoading: false })
+    const { getByTestId, getAllByTestId } = renderWithProviders(<AIBots />)
+    const monCard = getByTestId('aibots-mw-ai-bots')
+    expect(monCard).toHaveTextContent('Applied to (1)')
+    expect(monCard).toHaveTextContent('HTTPS')
+    expect(monCard).toHaveTextContent('web')
+    // a middleware with no usage shows the empty state
+    expect(getByTestId('aibots-mw-ai-bots-block')).toHaveTextContent('Not attached to any router')
+    // grouped ONCE per middleware name (not duplicated per node)
+    expect(getAllByTestId('aibots-mw-ai-bots').length).toBe(1)
+  })
+
   it('shows served-by provenance and BOTH the monitor and block middleware rows', () => {
     vi.mocked(useAibots).mockReturnValue({ data: sample, error: undefined, isLoading: false })
     const { getByTestId } = renderWithProviders(<AIBots />)

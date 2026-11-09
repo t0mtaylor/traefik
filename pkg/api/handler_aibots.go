@@ -131,6 +131,9 @@ type AIBotsResponse struct {
 	Middlewares []aibotsMiddleware `json:"middlewares"`
 	// ServedBy identifies the container/node/version that answered THIS request.
 	ServedBy instanceinfo.ServedBy `json:"servedBy"`
+	// Usage maps each aibots middleware name -> the routers that apply it (config-derived,
+	// instance-wide). Includes an empty list for a configured middleware with no router.
+	Usage map[string][]MiddlewareUsage `json:"usage"`
 }
 
 // aibotsReader is the minimal read-only valkey surface /api/aibots needs (an interface so the
@@ -181,6 +184,7 @@ func (h *Handler) getAIBots(rw http.ResponseWriter, request *http.Request) {
 		resp.Mode = "unknown"
 	}
 	resp.Config = conn.configInfo()
+	resp.Usage = selectUsage(h.middlewareUsage(), h.aibotsMiddlewareNames())
 
 	reader := h.aibotsResolveReader(conn)
 	if reader == nil {
@@ -681,3 +685,18 @@ func scanKeys(ctx context.Context, c redis.UniversalClient, prefix string, maxKe
 
 // ensure the valkey reader satisfies the interface.
 var _ aibotsReader = (*valkeyAIBotsReader)(nil)
+
+// aibotsMiddlewareNames returns the fully-qualified names of every AIBots middleware configured on
+// this instance (monitor AND block), for the usage map.
+func (h *Handler) aibotsMiddlewareNames() []string {
+	var names []string
+	if h.runtimeConfiguration == nil {
+		return names
+	}
+	for name, mi := range h.runtimeConfiguration.Middlewares {
+		if mi != nil && mi.Middleware != nil && mi.Middleware.AIBots != nil {
+			names = append(names, name)
+		}
+	}
+	return names
+}
