@@ -15,6 +15,19 @@ export type BoomNode = {
   version?: string
 }
 
+// One interface (request Host: gamegearstation, ppr, betaradio, …) — aggregated swarm-wide across
+// both tiers. intercepted = backend-emitted BOOM accepted/decoded here; encoded = bodies this
+// middleware BOOM-encoded for a boom-capable client.
+export type BoomIface = {
+  jsonBytes: number
+  boomBytes: number
+  savedBytes: number
+  savedPct: number
+  payloads: number
+  intercepted: number
+  encoded: number
+}
+
 export type BoomResponse = {
   degraded: boolean
   reason?: string
@@ -26,6 +39,8 @@ export type BoomResponse = {
   savedPct: number
   payloads: number
   nodes: Record<string, BoomNode>
+  // Per-interface (request Host) savings, aggregated swarm-wide across both tiers.
+  interfaces?: Record<string, BoomIface>
   // The container/node/version that answered this request.
   servedBy?: API.ServedBy
   // usage maps each middleware name -> the routers that apply it (where it is used).

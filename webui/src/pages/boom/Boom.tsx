@@ -3,7 +3,7 @@ import { ReactNode, useMemo } from 'react'
 
 import { MiddlewareUsagePanel } from 'components/MiddlewareUsage'
 import ServedByLine from 'components/ServedByLine'
-import useBoom, { BoomNode, BoomResponse } from 'hooks/use-boom'
+import useBoom, { BoomIface, BoomNode, BoomResponse } from 'hooks/use-boom'
 import PageTitle from 'layout/PageTitle'
 
 const fmt = (n?: number): string => (typeof n === 'number' ? n.toLocaleString() : '—')
@@ -152,8 +152,44 @@ const NodeTile = ({ name, node }: { name: string; node: BoomNode }) => {
   )
 }
 
+const IfaceTile = ({ name, iface }: { name: string; iface: BoomIface }) => (
+  <Card css={{ p: '$3', minWidth: 0 }} data-testid={`boom-iface-${name}`}>
+    <Flex direction="column" gap={2} css={{ minWidth: 0 }}>
+      <Text css={{ fontFamily: 'monospace', fontWeight: '$semiBold', color: '$hiContrast', wordBreak: 'break-all' }}>
+        {name}
+      </Text>
+      <Flex css={{ gap: '$2', flexWrap: 'wrap' }}>
+        <Badge variant="green">accept/intercept {fmt(iface.intercepted)}</Badge>
+        {iface.encoded > 0 && <Badge>encode {fmt(iface.encoded)}</Badge>}
+      </Flex>
+      <Flex justify="between" css={{ gap: '$2' }}>
+        <Text css={{ color: '$grayBlue9', fontSize: '$1' }}>JSON</Text>
+        <Text css={{ fontFamily: 'monospace' }}>{bytes(iface.jsonBytes)}</Text>
+      </Flex>
+      <Flex justify="between" css={{ gap: '$2' }}>
+        <Text css={{ color: '$grayBlue9', fontSize: '$1' }}>BOOM</Text>
+        <Text css={{ fontFamily: 'monospace' }}>{bytes(iface.boomBytes)}</Text>
+      </Flex>
+      <Flex justify="between" css={{ gap: '$2' }}>
+        <Text css={{ color: '$grayBlue9', fontSize: '$1' }}>saved vs JSON</Text>
+        <Text css={{ fontFamily: 'monospace' }}>
+          {bytes(iface.savedBytes)} <Badge variant="green">{pct(iface.savedPct)}</Badge>
+        </Text>
+      </Flex>
+      <Text css={{ color: '$grayBlue9', fontSize: '$1' }}>{fmt(iface.payloads)} payloads</Text>
+    </Flex>
+  </Card>
+)
+
 export const BoomView = ({ data }: { data: BoomResponse }) => {
   const nodeNames = useMemo(() => Object.keys(data.nodes || {}).sort(), [data.nodes])
+  const ifaceNames = useMemo(
+    () =>
+      Object.keys(data.interfaces || {}).sort(
+        (a, b) => (data.interfaces?.[b]?.savedBytes || 0) - (data.interfaces?.[a]?.savedBytes || 0),
+      ),
+    [data.interfaces],
+  )
 
   return (
     <Flex direction="column" gap={5} data-testid="boom page" css={{ width: '100%', maxWidth: '100%' }}>
@@ -198,6 +234,26 @@ export const BoomView = ({ data }: { data: BoomResponse }) => {
           <Grid css={{ gridTemplateColumns: autoGrid(220), gap: '$3' }}>
             {nodeNames.map((name) => (
               <NodeTile key={name} name={name} node={data.nodes[name]} />
+            ))}
+          </Grid>
+        )}
+      </Flex>
+
+      <Flex direction="column" gap={2}>
+        <H2 css={{ fontSize: '$5', color: '$headingDefault' }}>Per interface (live)</H2>
+        <Text css={{ color: '$grayBlue9', fontSize: '$2', lineHeight: 1.5 }}>
+          BOOM accepted/intercepted from each backend interface (request host), decoded before the client is served,
+          with the encoded volume and bytes saved vs JSON. Aggregated swarm-wide across both tiers; passive and
+          opt-in (BOOM is never forced onto a client that cannot decode it).
+        </Text>
+        {ifaceNames.length === 0 ? (
+          <Text css={{ color: '$grayBlue9' }} data-testid="boom-no-ifaces">
+            No per-interface BOOM yet (no backend has emitted BOOM through an attached router).
+          </Text>
+        ) : (
+          <Grid css={{ gridTemplateColumns: autoGrid(260), gap: '$3' }}>
+            {ifaceNames.map((name) => (
+              <IfaceTile key={name} name={name} iface={(data.interfaces || {})[name]} />
             ))}
           </Grid>
         )}

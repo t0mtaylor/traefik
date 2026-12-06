@@ -10,8 +10,8 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/rs/zerolog/log"
 	"github.com/traefik/traefik/v3/pkg/boomcodec"
-	"github.com/traefik/traefik/v3/pkg/instanceinfo"
 	"github.com/traefik/traefik/v3/pkg/config/dynamic"
+	"github.com/traefik/traefik/v3/pkg/instanceinfo"
 )
 
 // This file implements the read-only /api/boom endpoint for the BOOM foundation. It mirrors the
@@ -50,6 +50,33 @@ type boomNode struct {
 	Version   string `json:"version,omitempty"`
 }
 
+// boomIface is one interface's (per request Host) savings in the /api/boom response, aggregated
+// swarm-wide + all tiers.
+type boomIface struct {
+	JSONBytes   uint64  `json:"jsonBytes"`
+	BoomBytes   uint64  `json:"boomBytes"`
+	SavedBytes  int64   `json:"savedBytes"`
+	SavedPct    float64 `json:"savedPct"`
+	Payloads    uint64  `json:"payloads"`
+	Intercepted uint64  `json:"intercepted"` // backend-emitted BOOM decoded/accounted here
+	Encoded     uint64  `json:"encoded"`     // bodies this middleware BOOM-encoded
+}
+
+// boomIfaceWire mirrors one interface entry in the boom:iface:<tier>:<node> map the middleware
+// publishes.
+type boomIfaceWire struct {
+	JSONBytes   uint64 `json:"jsonBytes"`
+	BoomBytes   uint64 `json:"boomBytes"`
+	Payloads    uint64 `json:"payloads"`
+	Intercepted uint64 `json:"intercepted"`
+	Encoded     uint64 `json:"encoded"`
+}
+
+// boomIfacePublishWire mirrors the full boom:iface:<tier>:<node> value.
+type boomIfacePublishWire struct {
+	Interfaces map[string]boomIfaceWire `json:"interfaces"`
+}
+
 // BOOMResponse is the /api/boom payload.
 type BOOMResponse struct {
 	Degraded bool   `json:"degraded"`
@@ -64,6 +91,9 @@ type BOOMResponse struct {
 	SavedPct   float64              `json:"savedPct"`
 	Payloads   uint64               `json:"payloads"`
 	Nodes      map[string]*boomNode `json:"nodes"`
+	// Interfaces maps each request-Host interface (gamegearstation, ppr, betaradio, …) to its
+	// cumulative BOOM accounting, aggregated swarm-wide across both tiers.
+	Interfaces map[string]*boomIface `json:"interfaces"`
 	// ServedBy identifies the container/node/version that answered THIS request.
 	ServedBy instanceinfo.ServedBy `json:"servedBy"`
 	// Usage maps each boomHttp middleware name -> the routers that apply it (config-derived).
@@ -75,6 +105,11 @@ type BOOMResponse struct {
 type boomReader interface {
 	// Savings SCANs <prefix>* and returns each node's parsed savings, keyed by node id.
 	Savings(ctx context.Context, prefix string) (map[string]*boomNode, error)
+	// Interfaces SCANs <prefix>* (the boom:iface: space) and returns the per-interface savings
+	// aggregated across every tier:node key, keyed by interface (request Host). excludeKey, when
+	// non-empty, is skipped so the caller can overlay its own fresh local counters without
+	// double-counting its (possibly stale) published key.
+	Interfaces(ctx context.Context, prefix, excludeKey string) (map[string]*boomIface, error)
 	Close() error
 }
 
@@ -148,6 +183,38 @@ func (h *Handler) getBOOM(rw http.ResponseWriter, request *http.Request) {
 	resp.SavedBytes = int64(resp.JSONBytes) - int64(resp.BoomBytes)
 	if resp.JSONBytes > 0 {
 		resp.SavedPct = float64(resp.SavedBytes) / float64(resp.JSONBytes) * 100
+	}
+
+	// Per-interface (per request Host) savings — aggregated swarm-wide across BOTH tiers from the
+	// boom:iface:<tier>:<node> keys, with THIS instance's own key excluded and its fresh local
+	// counters overlaid, so there is no double-count and the serving instance is never stale.
+	resp.Interfaces = map[string]*boomIface{}
+	ifacePrefix := dynamic.BoomIfacePrefix(conn.savingsPrefix)
+	ownIfaceKey := ifacePrefix + boomTierSeg() + ":" + conn.node
+	if reader != nil {
+		ictx, icancel := context.WithTimeout(request.Context(), 3*time.Second)
+		defer icancel()
+		if ifaces, err := reader.Interfaces(ictx, ifacePrefix, ownIfaceKey); err == nil {
+			resp.Interfaces = ifaces
+		}
+	}
+	for name, s := range boomcodec.InterfaceSavings() {
+		bi := resp.Interfaces[name]
+		if bi == nil {
+			bi = &boomIface{}
+			resp.Interfaces[name] = bi
+		}
+		bi.JSONBytes += s.JSONBytes
+		bi.BoomBytes += s.BoomBytes
+		bi.Payloads += s.Payloads
+		bi.Intercepted += s.Intercepted
+		bi.Encoded += s.Encoded
+	}
+	for _, bi := range resp.Interfaces {
+		bi.SavedBytes = int64(bi.JSONBytes) - int64(bi.BoomBytes)
+		if bi.JSONBytes > 0 {
+			bi.SavedPct = float64(bi.SavedBytes) / float64(bi.JSONBytes) * 100
+		}
 	}
 
 	resp.Enabled = conn.found || resp.Payloads > 0
@@ -326,7 +393,76 @@ func (r *valkeyBoomReader) Savings(ctx context.Context, prefix string) (map[stri
 	return out, nil
 }
 
+// Interfaces SCANs <prefix>* (the boom:iface: space) and GETs each per-tier:node interface map in
+// a pipeline, then aggregates them by interface name (request Host). excludeKey is skipped so the
+// caller can overlay its own fresh local counters without double-counting its published key.
+func (r *valkeyBoomReader) Interfaces(ctx context.Context, prefix, excludeKey string) (map[string]*boomIface, error) {
+	var keys []string
+	var cursor uint64
+	for len(keys) < boomSavingsScanCap {
+		batch, next, err := r.c.Scan(ctx, cursor, prefix+"*", 256).Result()
+		if err != nil {
+			return nil, err
+		}
+		keys = append(keys, batch...)
+		cursor = next
+		if cursor == 0 {
+			break
+		}
+	}
+	out := map[string]*boomIface{}
+	if len(keys) == 0 {
+		return out, nil
+	}
+
+	pipe := r.c.Pipeline()
+	cmds := make(map[string]*redis.StringCmd, len(keys))
+	for _, k := range keys {
+		if k == excludeKey {
+			continue
+		}
+		cmds[k] = pipe.Get(ctx, k)
+	}
+	_, _ = pipe.Exec(ctx)
+
+	for _, cmd := range cmds {
+		val, err := cmd.Result()
+		if err != nil {
+			continue
+		}
+		var w boomIfacePublishWire
+		if json.Unmarshal([]byte(val), &w) != nil {
+			continue
+		}
+		for name, iw := range w.Interfaces {
+			if name == "" {
+				continue
+			}
+			bi := out[name]
+			if bi == nil {
+				bi = &boomIface{}
+				out[name] = bi
+			}
+			bi.JSONBytes += iw.JSONBytes
+			bi.BoomBytes += iw.BoomBytes
+			bi.Payloads += iw.Payloads
+			bi.Intercepted += iw.Intercepted
+			bi.Encoded += iw.Encoded
+		}
+	}
+	return out, nil
+}
+
 func (r *valkeyBoomReader) Close() error { return r.c.Close() }
+
+// boomTierSeg returns the tier segment used in this instance's own boom:iface key — the tier
+// ("ext"/"int") or, when unknown, the container id — matching the middleware's key construction.
+func boomTierSeg() string {
+	if t := instanceinfo.Tier(); t != "" {
+		return t
+	}
+	return instanceinfo.Container()
+}
 
 // ensure the valkey reader satisfies the interface.
 var _ boomReader = (*valkeyBoomReader)(nil)

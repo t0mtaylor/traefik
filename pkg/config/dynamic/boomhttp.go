@@ -1,5 +1,7 @@
 package dynamic
 
+import "strings"
+
 // Default values for the BoomHTTP middleware. These mirror the application/boom HTTP
 // compression spec (docs/BOOM-HTTP-COMPRESSION-PIPELINE.md) and the reference Traefik plugin.
 const (
@@ -11,7 +13,25 @@ const (
 	// BoomHTTPDefaultSavingsPrefix is the valkey key prefix the middleware publishes this node's
 	// cumulative codec savings under (boom:savings:<node>), read swarm-wide by /api/boom.
 	BoomHTTPDefaultSavingsPrefix = "boom:savings:"
+	// BoomHTTPDefaultIfacePrefix is the valkey key prefix the middleware publishes this instance's
+	// PER-INTERFACE (per-request-Host) savings map under (boom:iface:<tier>:<node>), read
+	// swarm-wide by /api/boom. Kept separate + tier-scoped from the node-totals key so the ext and
+	// int tiers never collide on the same key (they share the hostname-keyed node-totals key).
+	BoomHTTPDefaultIfacePrefix = "boom:iface:"
 )
+
+// BoomIfacePrefix derives the per-interface key prefix from the configured node-savings prefix,
+// so a custom SavingsPrefix carries through (boom:savings: -> boom:iface:). The middleware
+// publisher and the /api/boom reader both call this so they always agree on the key space.
+func BoomIfacePrefix(savingsPrefix string) string {
+	if savingsPrefix == "" {
+		return BoomHTTPDefaultIfacePrefix
+	}
+	if strings.Contains(savingsPrefix, "savings") {
+		return strings.Replace(savingsPrefix, "savings", "iface", 1)
+	}
+	return savingsPrefix + "iface:"
+}
 
 // BoomHTTPDefaultTypes is the default list of compressible MIME types (a response whose
 // Content-Type contains any of these is eligible).

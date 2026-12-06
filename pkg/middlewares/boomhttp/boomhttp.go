@@ -23,6 +23,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -31,8 +32,8 @@ import (
 	"github.com/rs/zerolog/log"
 	boom "github.com/t0mtaylor/boom-format-go"
 	"github.com/traefik/traefik/v3/pkg/boomcodec"
-	"github.com/traefik/traefik/v3/pkg/instanceinfo"
 	"github.com/traefik/traefik/v3/pkg/config/dynamic"
+	"github.com/traefik/traefik/v3/pkg/instanceinfo"
 )
 
 const (
@@ -60,6 +61,7 @@ type boomHTTP struct {
 	st       store
 	node     string
 	savinKey string
+	ifaceKey string
 }
 
 // New builds a BoomHTTP middleware. It applies defaults for zero-value fields and, when a valkey
@@ -89,6 +91,14 @@ func New(ctx context.Context, next http.Handler, config dynamic.BoomHTTP, name s
 		node:               resolveNode(config.Node),
 	}
 	m.savinKey = prefix + m.node
+	// Per-interface savings go to a SEPARATE, tier-scoped key so ext and int (which share the
+	// hostname-keyed node-totals key) never collide. Fall back to the container id when the tier
+	// is unknown, so the key is always unique per publishing task.
+	tierSeg := instanceinfo.Tier()
+	if tierSeg == "" {
+		tierSeg = instanceinfo.Container()
+	}
+	m.ifaceKey = dynamic.BoomIfacePrefix(prefix) + tierSeg + ":" + m.node
 
 	if config.ValkeyAddr != "" || len(config.ValkeySentinels) > 0 {
 		m.st = newValkeyStore(config.ValkeyAddr, config.ValkeySentinels, config.ValkeyMaster, config.ValkeyPassword, config.ValkeyDB)
@@ -125,9 +135,45 @@ func (m *boomHTTP) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		m:                 m,
 		buf:               &bytes.Buffer{},
 		clientAcceptsBoom: accepts,
+		iface:             ifaceHost(req),
 	}
 	m.next.ServeHTTP(wrapper, req)
 	wrapper.finish()
+}
+
+// ifaceHost returns the normalised request Host (lower-cased, port stripped) used as the
+// per-interface accounting key on the /api/boom dashboard, so savings break down per site
+// (gamegearstation, ppr, betaradio, …).
+func ifaceHost(req *http.Request) string {
+	h := req.Host
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	}
+	return strings.ToLower(strings.TrimSpace(h))
+}
+
+// isBoomResponse reports whether an upstream response is already BOOM-encoded, by its standard
+// HTTP markers (Content-Encoding: boom, or Content-Type: application/boom). BOOM responses MUST
+// carry Content-Encoding: boom (the HTTP contract), so this is a reliable pre-buffer signal.
+func isBoomResponse(contentEncoding, contentType string) bool {
+	if strings.Contains(strings.ToLower(contentEncoding), "boom") {
+		return true
+	}
+	return strings.Contains(strings.ToLower(contentType), "application/boom")
+}
+
+// statHeaderInt reads a non-negative integer from an X-Boom-* / Content-Length header, 0 if absent
+// or unparseable.
+func statHeaderInt(h http.Header, key string) int {
+	v := h.Get(key)
+	if v == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
 }
 
 // acceptsBoom reports whether the request advertises BOOM via Accept-Encoding ("boom" or
@@ -152,6 +198,7 @@ func (m *boomHTTP) savingsLoop(ctx context.Context) {
 	ticker := time.NewTicker(savingsPublishInterval)
 	defer ticker.Stop()
 	m.publishSavings(ctx)
+	m.publishInterfaces(ctx)
 	for {
 		select {
 		case <-ctx.Done():
@@ -159,6 +206,7 @@ func (m *boomHTTP) savingsLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			m.publishSavings(ctx)
+			m.publishInterfaces(ctx)
 		}
 	}
 }
@@ -191,7 +239,66 @@ func (m *boomHTTP) publishSavings(ctx context.Context) {
 	}
 }
 
-// responseWriter buffers the upstream body so it can be BOOM-encoded before being flushed.
+// ifaceWire is one interface's (per request Host) cumulative savings, published inside the
+// boom:iface:<tier>:<node> map and read by /api/boom.
+type ifaceWire struct {
+	JSONBytes   uint64 `json:"jsonBytes"`
+	BoomBytes   uint64 `json:"boomBytes"`
+	Payloads    uint64 `json:"payloads"`
+	Intercepted uint64 `json:"intercepted"`
+	Encoded     uint64 `json:"encoded"`
+}
+
+// ifacePublishWire is the JSON published to boom:iface:<tier>:<node>: this instance's
+// per-interface savings map plus the provenance of the publishing container.
+type ifacePublishWire struct {
+	Interfaces map[string]ifaceWire `json:"interfaces"`
+	NodeName   string               `json:"nodeName,omitempty"`
+	Tier       string               `json:"tier,omitempty"`
+	Container  string               `json:"container,omitempty"`
+	Version    string               `json:"version,omitempty"`
+}
+
+// publishInterfaces publishes this instance's per-interface savings snapshot to its
+// tier-scoped valkey key, off the request path and fail-soft (mirrors publishSavings).
+func (m *boomHTTP) publishInterfaces(ctx context.Context) {
+	stats := boomcodec.InterfaceSavings()
+	if len(stats) == 0 {
+		return
+	}
+	id := instanceinfo.Get()
+	ifaces := make(map[string]ifaceWire, len(stats))
+	for name, s := range stats {
+		ifaces[name] = ifaceWire{
+			JSONBytes:   s.JSONBytes,
+			BoomBytes:   s.BoomBytes,
+			Payloads:    s.Payloads,
+			Intercepted: s.Intercepted,
+			Encoded:     s.Encoded,
+		}
+	}
+	b, err := json.Marshal(ifacePublishWire{
+		Interfaces: ifaces,
+		NodeName:   id.NodeName,
+		Tier:       id.Tier,
+		Container:  id.Container,
+		Version:    id.Version,
+	})
+	if err != nil {
+		return
+	}
+	cctx, cancel := context.WithTimeout(ctx, valkeyWriteTimeout)
+	defer cancel()
+	if err := m.st.SetSavings(cctx, m.ifaceKey, string(b), savingsTTL); err != nil {
+		log.Ctx(ctx).Debug().Err(err).Str("key", m.ifaceKey).Msg("boomhttp: iface savings publish failed (fail-soft)")
+	}
+}
+
+// responseWriter buffers the upstream body so it can be BOOM-encoded before being flushed — but
+// ONLY when buffering is actually needed (see WriteHeader). For an already-BOOM backend response
+// bound for a boom-capable client, and for a plain response bound for a non-boom client, it
+// streams straight through without buffering, so attaching this middleware to a content/media
+// router never buffers large HTML/image/stream responses in memory.
 type responseWriter struct {
 	http.ResponseWriter
 
@@ -199,8 +306,12 @@ type responseWriter struct {
 	buf               *bytes.Buffer
 	statusCode        int
 	contentType       string
+	contentEncoding   string
 	wroteHeader       bool
 	clientAcceptsBoom bool
+	iface             string
+	stream            bool // true => body written straight to the underlying writer, not buffered
+	accounted         bool // per-interface savings already recorded for this response
 }
 
 func (w *responseWriter) WriteHeader(statusCode int) {
@@ -209,61 +320,115 @@ func (w *responseWriter) WriteHeader(statusCode int) {
 	}
 	w.wroteHeader = true
 	w.statusCode = statusCode
-	w.contentType = w.Header().Get("Content-Type")
+	h := w.Header()
+	w.contentType = h.Get("Content-Type")
+	w.contentEncoding = h.Get("Content-Encoding")
+
+	// Decide buffer-vs-stream BEFORE any body byte is seen.
+	if isBoomResponse(w.contentEncoding, w.contentType) {
+		if w.clientAcceptsBoom {
+			// Common case (e.g. gamegearstation / ppr / betaradio SSR when a client opted into
+			// BOOM): the backend already produced a BOOM body and the client can read it. Account
+			// the savings from the backend's own X-Boom-* size headers — no decode, so this works
+			// even when this pure-Go (CGO-off) build cannot decode a natively-encoded body — and
+			// stream the body through byte-for-byte.
+			w.accountFromHeaders(h)
+			w.stream = true
+			w.ResponseWriter.WriteHeader(statusCode)
+			return
+		}
+		// Rare: a BOOM body bound for a client that did NOT advertise BOOM. Buffer it so finish()
+		// can decode it to the original bytes before delivery. (In this fleet wa strips upstream
+		// Accept-Encoding, and a backend only emits BOOM when the client advertised it, so this
+		// branch is effectively unreachable — kept for correctness.)
+		return
+	}
+	if !w.clientAcceptsBoom {
+		// Plain response, non-boom client: nothing for BOOM to do — stream straight through.
+		w.stream = true
+		w.ResponseWriter.WriteHeader(statusCode)
+		return
+	}
+	// Plain response, boom-capable client: buffer so finish() can BOOM-encode it. Header is
+	// written in finish() once the encode decision is made.
 }
 
 func (w *responseWriter) Write(data []byte) (int, error) {
 	if !w.wroteHeader {
 		w.WriteHeader(http.StatusOK)
 	}
+	if w.stream {
+		return w.ResponseWriter.Write(data)
+	}
 	return w.buf.Write(data)
 }
 
-// finish decides whether to compress the buffered body and writes the final response.
+// accountFromHeaders records the per-interface savings of a backend-emitted BOOM response using
+// the backend's own X-Boom-Original-Size / X-Boom-Compressed-Size (or Content-Length) headers.
+// Best-effort and idempotent: without an original-size header it records nothing.
+func (w *responseWriter) accountFromHeaders(h http.Header) {
+	if w.accounted {
+		return
+	}
+	orig := statHeaderInt(h, "X-Boom-Original-Size")
+	if orig <= 0 {
+		return
+	}
+	comp := statHeaderInt(h, "X-Boom-Compressed-Size")
+	if comp <= 0 {
+		comp = statHeaderInt(h, "Content-Length")
+	}
+	if comp <= 0 {
+		return
+	}
+	boomcodec.AddHTTPSavingsFor(w.iface, orig, comp, true)
+	w.accounted = true
+}
+
+// finish writes the final response for the BUFFERED paths. Streamed responses (the common
+// backend-BOOM-to-boom-client case and the plain-to-non-boom-client case) were already written
+// through in Write, so finish is a no-op for them.
 func (w *responseWriter) finish() {
+	if w.stream {
+		return
+	}
 	if w.statusCode == 0 {
 		w.statusCode = http.StatusOK
 	}
 	body := w.buf.Bytes()
 	origSize := len(body)
 
-	// Backend-emitted BOOM accounting: if the backend already produced a BOOM body (magic bytes),
-	// account its savings here (JSON counterfactual vs actual BOOM) EXACTLY ONCE and never
-	// re-encode it. This branch returns before the encode+AddHTTPSavings path below, so a given
-	// response is counted at most once.
-	if boom.IsValidBoom(body) {
-		if v, derr := boom.Decode(body); derr == nil {
-			if jsonOut, jerr := json.Marshal(v); jerr == nil {
-				boomcodec.AddHTTPSavings(len(jsonOut), origSize) // JSON counterfactual vs actual BOOM — count ONCE
-				if !w.clientAcceptsBoom {
-					// client can't read BOOM -> deliver the decoded JSON
-					h := w.Header()
-					h.Del("Content-Encoding")
-					h.Set("Content-Type", "application/json")
-					h.Set("Content-Length", strconv.Itoa(len(jsonOut)))
-					w.ResponseWriter.WriteHeader(w.statusCode)
-					_, _ = w.ResponseWriter.Write(jsonOut)
-					return
-				}
+	// Buffered BOOM body bound for a non-boom client (rare — see WriteHeader): account from the
+	// backend's size headers, then DECODE to the original bytes via the library's faithful
+	// format-dispatching decoder (text stays text, a JSON object becomes JSON) so the client gets
+	// readable content. If this pure-Go build cannot decode the body (native codec), forward the
+	// BOOM body unchanged as a last resort.
+	if isBoomResponse(w.contentEncoding, w.contentType) || boom.IsValidBoom(body) {
+		w.accountFromHeaders(w.Header())
+		if decoded, ct, ok := decodeBoomBody(w.Header(), body); ok {
+			if !w.accounted {
+				// No size headers to account from — use the decoded size as the counterfactual.
+				boomcodec.AddHTTPSavingsFor(w.iface, len(decoded), origSize, true)
+				w.accounted = true
 			}
+			h := w.Header()
+			h.Del("Content-Encoding")
+			stripBoomStatHeaders(h)
+			if ct != "" {
+				h.Set("Content-Type", ct)
+			}
+			h.Set("Content-Length", strconv.Itoa(len(decoded)))
+			w.ResponseWriter.WriteHeader(w.statusCode)
+			_, _ = w.ResponseWriter.Write(decoded)
+			return
 		}
-		// client accepts BOOM (or decode/marshal failed) -> forward the BOOM body as-is
-		h := w.Header()
-		h.Set("Content-Encoding", "boom")
-		h.Set("Vary", "Accept-Encoding")
+		// Cannot decode — forward the BOOM body as-is (best effort).
 		w.passthrough(body)
 		return
 	}
 
-	// Body is NOT already BOOM. If we only buffered to inspect for a backend BOOM body (the client
-	// did not ask for BOOM), pass the ORIGINAL through unchanged — never hand a non-boom client a
-	// re-encoded BOOM body.
-	if !w.clientAcceptsBoom {
-		w.passthrough(body)
-		return
-	}
-
-	// Not eligible — pass through byte-for-byte.
+	// Body is NOT BOOM and the client accepts BOOM: try to BOOM-encode it (the only reason we
+	// buffered). Not eligible — pass through byte-for-byte.
 	if origSize < w.m.minLength || !w.isCompressibleType() {
 		w.passthrough(body)
 		return
@@ -276,8 +441,8 @@ func (w *responseWriter) finish() {
 		return
 	}
 
-	// Fold the real byte delta into the shared savings counters.
-	boomcodec.AddHTTPSavings(origSize, len(encoded))
+	// Fold the real byte delta into the shared savings counters, attributed to this interface.
+	boomcodec.AddHTTPSavingsFor(w.iface, origSize, len(encoded), false)
 
 	// Required BOOM response headers (docs/BOOM-HTTP-COMPRESSION-PIPELINE.md).
 	h := w.Header()
@@ -299,6 +464,45 @@ func (w *responseWriter) passthrough(body []byte) {
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.ResponseWriter.WriteHeader(w.statusCode)
 	_, _ = w.ResponseWriter.Write(body)
+}
+
+// decodeBoomBody faithfully decodes a BOOM response body back to its original bytes via the
+// library's format-dispatching decoder: a text/CSS/micro body yields its original bytes, a BOOM
+// object body yields its JSON. ok=false when this build cannot decode the body (e.g. a
+// natively-encoded body under CGO_ENABLED=0). contentType comes from the backend's
+// X-Boom-Original-Content-Type / X-Boom-Original-Type header (application/json for an object).
+func decodeBoomBody(h http.Header, body []byte) (out []byte, contentType string, ok bool) {
+	db, err := boom.DecodeBody(body)
+	if err != nil {
+		return nil, "", false
+	}
+	ct := h.Get("X-Boom-Original-Content-Type")
+	if ct == "" {
+		ct = h.Get("X-Boom-Original-Type")
+	}
+	if db.IsValue {
+		jb, jerr := json.Marshal(db.Value)
+		if jerr != nil {
+			return nil, "", false
+		}
+		if ct == "" {
+			ct = "application/json"
+		}
+		return jb, ct, true
+	}
+	return db.Bytes, ct, true
+}
+
+// stripBoomStatHeaders removes the X-Boom-* stats headers from a response whose BOOM body we have
+// decoded back to plain, so the delivered response carries no stale BOOM metadata.
+func stripBoomStatHeaders(h http.Header) {
+	for _, k := range []string{
+		"X-Boom-Source", "X-Boom-Mode", "X-Boom-Quality",
+		"X-Boom-Original-Size", "X-Boom-Compressed-Size",
+		"X-Boom-Original-Content-Type", "X-Boom-Original-Type",
+	} {
+		h.Del(k)
+	}
 }
 
 // encode BOOM-encodes an eligible body using only pure-Go paths: a JSON body is parsed and

@@ -93,6 +93,36 @@ func TestCompressesEligibleResponse(t *testing.T) {
 	}
 }
 
+// TestPerInterfaceAttribution: an eligible encode is attributed to the request Host, so the
+// /api/boom dashboard can break savings down per site (gamegearstation, ppr, betaradio, …).
+func TestPerInterfaceAttribution(t *testing.T) {
+	body := eligibleJSONBody(t)
+	next := http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+		rw.Header().Set("Content-Type", "application/json")
+		rw.WriteHeader(http.StatusOK)
+		_, _ = rw.Write(body)
+	})
+	h := newTestMiddleware(t, next)
+
+	req := httptest.NewRequest(http.MethodGet, "http://ggs.example/data", nil)
+	req.Host = "ggs.example:8880" // port must be stripped -> interface "ggs.example"
+	req.Header.Set("Accept-Encoding", "boom")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	stats := boomcodec.InterfaceSavings()
+	s, ok := stats["ggs.example"]
+	if !ok {
+		t.Fatalf("no per-interface entry for ggs.example: %#v", stats)
+	}
+	if s.Encoded < 1 || s.Payloads < 1 {
+		t.Fatalf("ggs.example not attributed (encoded=%d payloads=%d)", s.Encoded, s.Payloads)
+	}
+	if s.BoomBytes == 0 || s.JSONBytes <= s.BoomBytes {
+		t.Fatalf("ggs.example byte accounting wrong: json=%d boom=%d", s.JSONBytes, s.BoomBytes)
+	}
+}
+
 func TestBelowMinLengthPassthrough(t *testing.T) {
 	body := []byte(`{"small":"json"}`) // well under MinLength
 	next := http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
@@ -215,6 +245,11 @@ func TestBackendBoomAccountedNonBoomClient(t *testing.T) {
 	next := http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
 		rw.Header().Set("Content-Type", "application/boom")
 		rw.Header().Set("Content-Encoding", "boom")
+		// A real BOOM HTTP response carries its measured sizes; the middleware accounts from these
+		// (no decode needed), and X-Boom-Original-Content-Type names the delivered type.
+		rw.Header().Set("X-Boom-Original-Size", strconv.Itoa(len(jsonCounter)))
+		rw.Header().Set("X-Boom-Compressed-Size", strconv.Itoa(len(boomBody)))
+		rw.Header().Set("X-Boom-Original-Content-Type", "application/json")
 		rw.WriteHeader(http.StatusOK)
 		_, _ = rw.Write(boomBody)
 	})
@@ -266,6 +301,8 @@ func TestBackendBoomForwardedBoomClient(t *testing.T) {
 	next := http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
 		rw.Header().Set("Content-Type", "application/boom")
 		rw.Header().Set("Content-Encoding", "boom")
+		rw.Header().Set("X-Boom-Original-Size", strconv.Itoa(len(jsonCounter)))
+		rw.Header().Set("X-Boom-Compressed-Size", strconv.Itoa(len(boomBody)))
 		rw.WriteHeader(http.StatusOK)
 		_, _ = rw.Write(boomBody)
 	})

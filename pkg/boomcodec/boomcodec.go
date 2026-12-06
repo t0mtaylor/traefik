@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	boom "github.com/t0mtaylor/boom-format-go"
@@ -81,6 +82,106 @@ func AddHTTPSavings(originalBytes, compressedBytes int) {
 	jsonBytesCtr.Add(uint64(originalBytes))
 	boomBytesCtr.Add(uint64(compressedBytes))
 	payloadsCtr.Add(1)
+}
+
+// --- Per-interface (per-HTTP-host) savings registry -------------------------------------------
+//
+// The boomhttp middleware attributes each HTTP savings measurement to the request Host (the
+// "interface"), so the /api/boom dashboard can break the node/global totals down per site
+// (gamegearstation, ppr, betaradio, …). Bounded to maxInterfaces distinct hosts so a flood of
+// random/forged Host headers can never grow this map without limit; past the cap, new hosts fold
+// into a shared "other" bucket. All counters are atomics behind an RWMutex that is only taken for
+// the rare first-touch of a new host, so the steady-state path is lock-free reads + atomic adds.
+
+const maxInterfaces = 256
+
+// IfaceStat is one interface's cumulative BOOM accounting (a value snapshot).
+type IfaceStat struct {
+	JSONBytes   uint64 // counterfactual JSON (pre-BOOM) bytes
+	BoomBytes   uint64 // actual BOOM bytes
+	Payloads    uint64 // measured BOOM payloads
+	Intercepted uint64 // backend-emitted BOOM bodies decoded here (accept/intercept)
+	Encoded     uint64 // bodies this middleware BOOM-encoded for a boom-capable client
+}
+
+type ifaceCtr struct {
+	jsonBytes   atomic.Uint64
+	boomBytes   atomic.Uint64
+	payloads    atomic.Uint64
+	intercepted atomic.Uint64
+	encoded     atomic.Uint64
+}
+
+var (
+	ifaceMu  sync.RWMutex
+	ifaceReg = map[string]*ifaceCtr{}
+)
+
+func ifaceFor(name string) *ifaceCtr {
+	if name == "" {
+		name = "unknown"
+	}
+	ifaceMu.RLock()
+	c := ifaceReg[name]
+	ifaceMu.RUnlock()
+	if c != nil {
+		return c
+	}
+	ifaceMu.Lock()
+	defer ifaceMu.Unlock()
+	if c = ifaceReg[name]; c != nil {
+		return c
+	}
+	if len(ifaceReg) >= maxInterfaces {
+		if c = ifaceReg["other"]; c != nil {
+			return c
+		}
+		c = &ifaceCtr{}
+		ifaceReg["other"] = c
+		return c
+	}
+	c = &ifaceCtr{}
+	ifaceReg[name] = c
+	return c
+}
+
+// AddHTTPSavingsFor records an HTTP savings measurement AND attributes it to one interface
+// (iface, typically the request Host). It folds into the process-global counters via the same
+// accounting as AddHTTPSavings, so the global/per-node totals and the per-interface totals stay
+// consistent. intercepted selects whether this was a backend-emitted BOOM body decoded here
+// (true, an accept/intercept) or a body this middleware BOOM-encoded for a boom-capable client
+// (false). A non-positive originalBytes is ignored (mirrors AddHTTPSavings).
+func AddHTTPSavingsFor(iface string, originalBytes, compressedBytes int, intercepted bool) {
+	if originalBytes <= 0 {
+		return
+	}
+	AddHTTPSavings(originalBytes, compressedBytes)
+	c := ifaceFor(iface)
+	c.jsonBytes.Add(uint64(originalBytes))
+	c.boomBytes.Add(uint64(compressedBytes))
+	c.payloads.Add(1)
+	if intercepted {
+		c.intercepted.Add(1)
+	} else {
+		c.encoded.Add(1)
+	}
+}
+
+// InterfaceSavings returns a snapshot of every interface's cumulative savings.
+func InterfaceSavings() map[string]IfaceStat {
+	ifaceMu.RLock()
+	defer ifaceMu.RUnlock()
+	out := make(map[string]IfaceStat, len(ifaceReg))
+	for k, c := range ifaceReg {
+		out[k] = IfaceStat{
+			JSONBytes:   c.jsonBytes.Load(),
+			BoomBytes:   c.boomBytes.Load(),
+			Payloads:    c.payloads.Load(),
+			Intercepted: c.intercepted.Load(),
+			Encoded:     c.encoded.Load(),
+		}
+	}
+	return out
 }
 
 // Savings returns the cumulative counters: total JSON (counterfactual) bytes, total BOOM bytes,

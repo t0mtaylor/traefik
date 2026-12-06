@@ -13,8 +13,9 @@ import (
 )
 
 type fakeBoomReader struct {
-	nodes map[string]*boomNode
-	err   error
+	nodes  map[string]*boomNode
+	ifaces map[string]*boomIface
+	err    error
 }
 
 func (f *fakeBoomReader) Savings(_ context.Context, _ string) (map[string]*boomNode, error) {
@@ -22,6 +23,17 @@ func (f *fakeBoomReader) Savings(_ context.Context, _ string) (map[string]*boomN
 		return nil, f.err
 	}
 	return f.nodes, nil
+}
+func (f *fakeBoomReader) Interfaces(_ context.Context, _, _ string) (map[string]*boomIface, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	out := map[string]*boomIface{}
+	for k, v := range f.ifaces {
+		cp := *v
+		out[k] = &cp
+	}
+	return out, nil
 }
 func (f *fakeBoomReader) Close() error { return nil }
 
@@ -81,6 +93,32 @@ func TestBoomAggregatesNodesAndEnabled(t *testing.T) {
 	}
 	if out.SavedPct <= 0 {
 		t.Fatalf("savedPct not computed: %f", out.SavedPct)
+	}
+}
+
+func TestBoomAggregatesInterfaces(t *testing.T) {
+	reader := &fakeBoomReader{
+		nodes: map[string]*boomNode{"mx01": {JSONBytes: 1000, BoomBytes: 400, Payloads: 10}},
+		ifaces: map[string]*boomIface{
+			"ggs-int.thetomtaylor.co.uk": {JSONBytes: 326593, BoomBytes: 43719, Payloads: 3, Intercepted: 3},
+			"ppr.br-int.betastream.net":  {JSONBytes: 358389, BoomBytes: 85744, Payloads: 2, Intercepted: 2},
+		},
+	}
+	h := boomHandlerWith(boomMiddleware(), reader)
+	out := doBoom(t, h)
+
+	if out.Interfaces["ggs-int.thetomtaylor.co.uk"] == nil || out.Interfaces["ppr.br-int.betastream.net"] == nil {
+		t.Fatalf("missing interfaces: %#v", out.Interfaces)
+	}
+	ggs := out.Interfaces["ggs-int.thetomtaylor.co.uk"]
+	if ggs.SavedBytes != int64(326593-43719) {
+		t.Fatalf("ggs savedBytes = %d, want %d", ggs.SavedBytes, 326593-43719)
+	}
+	if ggs.SavedPct < 80 || ggs.SavedPct > 95 {
+		t.Fatalf("ggs savedPct = %f, want ~87", ggs.SavedPct)
+	}
+	if ggs.Intercepted != 3 {
+		t.Fatalf("ggs intercepted = %d, want 3", ggs.Intercepted)
 	}
 }
 
