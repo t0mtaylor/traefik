@@ -124,6 +124,11 @@ const NodeTile = ({ name, node }: { name: string; node: BoomNode }) => {
     <Card css={{ p: '$3', minWidth: 0 }} data-testid={`boom-node-${name}`}>
       <Flex direction="column" gap={2} css={{ minWidth: 0 }}>
         <Text css={{ fontWeight: '$semiBold', color: '$hiContrast' }}>{name}</Text>
+        <Flex css={{ gap: '$1', flexWrap: 'wrap' }}>
+          {/* The per-node plane is the wire/control plane (Marshal heartbeats) — it carries no
+              Content-Type, so there is no honest per-type split here (don't fake one). */}
+          <Badge data-testid={`boom-node-wire-${name}`}>wire (typeless)</Badge>
+        </Flex>
         <Flex justify="between" css={{ gap: '$2' }}>
           <Text css={{ color: '$grayBlue9', fontSize: '$1' }}>JSON</Text>
           <Text css={{ fontFamily: 'monospace' }}>{bytes(node.jsonBytes)}</Text>
@@ -161,15 +166,19 @@ const orderedTypes = (byType?: Record<string, BoomTypeStat>): [string, BoomTypeS
   return KIND_ORDER.filter((k) => byType[k] && byType[k].payloads > 0).map((k): [string, BoomTypeStat] => [k, byType[k]])
 }
 
-// Compact per-content-type badges (e.g. "HTML 86%") — BOOM over HTTP is not just JSON.
-const TypeBadges = ({ byType, testid }: { byType?: Record<string, BoomTypeStat>; testid?: string }) => {
+// Compact per-content-type badges — each shows bytes saved vs original (% of original) and the
+// payload count for that content type. Only types with payloads>0 render (orderedTypes filters),
+// so a JSON-only interface shows no empty CSS/JS badges. BOOM over HTTP is not just JSON. Used on
+// each interface row AND as the "BOOM HTTP" totals row; per-badge testids are namespaced by the
+// group testid so the same type can appear on many rows without a testid collision.
+const TypeBadges = ({ byType, testid }: { byType?: Record<string, BoomTypeStat>; testid: string }) => {
   const types = orderedTypes(byType)
   if (types.length === 0) return null
   return (
     <Flex css={{ gap: '$1', flexWrap: 'wrap' }} data-testid={testid}>
       {types.map(([k, ts]) => (
-        <Badge key={k} variant="green" data-testid={`boom-typebadge-${k}`}>
-          {KIND_LABEL[k] || k} {pct(ts.savedPct)}
+        <Badge key={k} variant="green" data-testid={`${testid}-${k}`}>
+          {KIND_LABEL[k] || k} {bytes(ts.savedBytes)} ({pct(ts.savedPct)}) · {fmt(ts.payloads)}p
         </Badge>
       ))}
     </Flex>
@@ -277,9 +286,18 @@ export const BoomView = ({ data }: { data: BoomResponse }) => {
         </Grid>
         {orderedTypes(data.byType).length > 0 && (
           <Flex direction="column" gap={2}>
+            <Flex align="center" css={{ gap: '$2', flexWrap: 'wrap' }}>
+              <Text css={{ color: '$hiContrast', fontSize: '$2', fontWeight: '$semiBold' }}>
+                BOOM HTTP — totals by content type
+              </Text>
+              <Badge>HTTP termination plane</Badge>
+            </Flex>
+            {/* Total badges, one per content type, aggregated across ALL interfaces (saved vs
+                original + payload count). This is the HTTP plane only. */}
+            <TypeBadges byType={data.byType} testid="boom-http-totals" />
             <Text css={{ color: '$grayBlue9', fontSize: '$2', lineHeight: 1.5 }}>
-              By content type (the HTTP termination/decode plane — BOOM compresses HTML/CSS/JS as well as JSON; these
-              sum to the per-interface total, not the full headline which also includes the typeless wire plane):
+              BOOM compresses HTML/CSS/JS as well as JSON. These totals sum to the per-interface total — NOT the full
+              headline, which also includes the typeless wire/control plane (the per-node heartbeats).
             </Text>
             <Grid css={{ gridTemplateColumns: autoGrid(190), gap: '$3' }} data-testid="boom-bytype">
               {orderedTypes(data.byType).map(([k, ts]) => (

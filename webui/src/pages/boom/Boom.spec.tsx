@@ -92,7 +92,18 @@ describe('<Boom />', () => {
     // Largest-saving callout names the strongest interface.
     expect(getByTestId('boom page')).toHaveTextContent('Largest saving')
     expect(getByTestId('boom page')).toHaveTextContent('ggs-int.example')
-    // Per-interface content-type badges.
+    // Per-interface content-type badges, each with saved bytes + payload count for that type.
     expect(getByTestId('boom-iface-types-ggs-int.example')).toHaveTextContent('HTML')
+    expect(getByTestId('boom-iface-types-ggs-int.example-html')).toHaveTextContent('2p')
+
+    // "BOOM HTTP" totals badge row (one badge per content type, across all interfaces).
+    expect(getByTestId('boom page')).toHaveTextContent('BOOM HTTP')
+    expect(getByTestId('boom-http-totals')).toBeInTheDocument()
+    expect(getByTestId('boom-http-totals-html')).toHaveTextContent('HTML')
+    expect(getByTestId('boom-http-totals-html')).toHaveTextContent('4p') // 4 html payloads across ifaces
+    expect(getByTestId('boom-http-totals-css')).toHaveTextContent('CSS')
+
+    // Per-node (wire) rows carry an honest typeless badge, NOT a faked per-type split.
+    expect(getByTestId('boom-node-wire-mx01')).toHaveTextContent('wire (typeless)')
   })
 })
