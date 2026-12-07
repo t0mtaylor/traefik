@@ -90,14 +90,17 @@ func New(ctx context.Context, next http.Handler, config dynamic.BoomHTTP, name s
 		types:              config.Types,
 		node:               resolveNode(config.Node),
 	}
-	m.savinKey = prefix + m.node
-	// Per-interface savings go to a SEPARATE, tier-scoped key so ext and int (which share the
-	// hostname-keyed node-totals key) never collide. Fall back to the container id when the tier
-	// is unknown, so the key is always unique per publishing task.
+	// Both the node-totals key AND the per-interface key are TIER-SCOPED (boom:savings:<tier>:<node>
+	// and boom:iface:<tier>:<node>) so the ext and int tiers never collide on a shared key. Before
+	// tier-scoping the node key, ext + int both wrote the bare hostname key boom:savings:<node>
+	// (last-writer-wins), so the int dashboard's "Per node" rows flickered between the two tiers'
+	// values/versions. Fall back to the container id when the tier is unknown, so the key is always
+	// unique per publishing task.
 	tierSeg := instanceinfo.Tier()
 	if tierSeg == "" {
 		tierSeg = instanceinfo.Container()
 	}
+	m.savinKey = dynamic.BoomSavingsTierPrefix(prefix, tierSeg) + m.node
 	m.ifaceKey = dynamic.BoomIfacePrefix(prefix) + tierSeg + ":" + m.node
 
 	if config.ValkeyAddr != "" || len(config.ValkeySentinels) > 0 {
@@ -247,6 +250,15 @@ type ifaceWire struct {
 	Payloads    uint64 `json:"payloads"`
 	Intercepted uint64 `json:"intercepted"`
 	Encoded     uint64 `json:"encoded"`
+	// ByType breaks this interface down per content-type (json|html|css|js|other); sum == aggregate.
+	ByType map[string]typeWire `json:"byType,omitempty"`
+}
+
+// typeWire is one content-type bucket's savings inside an ifaceWire.
+type typeWire struct {
+	JSONBytes uint64 `json:"jsonBytes"`
+	BoomBytes uint64 `json:"boomBytes"`
+	Payloads  uint64 `json:"payloads"`
 }
 
 // ifacePublishWire is the JSON published to boom:iface:<tier>:<node>: this instance's
@@ -269,12 +281,20 @@ func (m *boomHTTP) publishInterfaces(ctx context.Context) {
 	id := instanceinfo.Get()
 	ifaces := make(map[string]ifaceWire, len(stats))
 	for name, s := range stats {
+		var bt map[string]typeWire
+		if len(s.ByType) > 0 {
+			bt = make(map[string]typeWire, len(s.ByType))
+			for k, ts := range s.ByType {
+				bt[k] = typeWire{JSONBytes: ts.JSONBytes, BoomBytes: ts.BoomBytes, Payloads: ts.Payloads}
+			}
+		}
 		ifaces[name] = ifaceWire{
 			JSONBytes:   s.JSONBytes,
 			BoomBytes:   s.BoomBytes,
 			Payloads:    s.Payloads,
 			Intercepted: s.Intercepted,
 			Encoded:     s.Encoded,
+			ByType:      bt,
 		}
 	}
 	b, err := json.Marshal(ifacePublishWire{
@@ -381,7 +401,17 @@ func (w *responseWriter) accountFromHeaders(h http.Header) {
 	if comp <= 0 {
 		return
 	}
-	boomcodec.AddHTTPSavingsFor(w.iface, orig, comp, true)
+	// Original (pre-BOOM) content type for the per-type split: the backend's own
+	// X-Boom-Original-Content-Type when present (ppr/nginx-filter sets it), else the response's
+	// Content-Type (ggs keeps text/html on the BOOM response), else whatever we captured.
+	ct := h.Get("X-Boom-Original-Content-Type")
+	if ct == "" {
+		ct = h.Get("X-Boom-Original-Type")
+	}
+	if ct == "" {
+		ct = w.contentType
+	}
+	boomcodec.AddHTTPSavingsFor(w.iface, orig, comp, true, ct)
 	w.accounted = true
 }
 
@@ -408,7 +438,11 @@ func (w *responseWriter) finish() {
 		if decoded, ct, ok := decodeBoomBody(w.Header(), body); ok {
 			if !w.accounted {
 				// No size headers to account from — use the decoded size as the counterfactual.
-				boomcodec.AddHTTPSavingsFor(w.iface, len(decoded), origSize, true)
+				dct := ct
+				if dct == "" {
+					dct = w.contentType
+				}
+				boomcodec.AddHTTPSavingsFor(w.iface, len(decoded), origSize, true, dct)
 				w.accounted = true
 			}
 			h := w.Header()
@@ -441,8 +475,9 @@ func (w *responseWriter) finish() {
 		return
 	}
 
-	// Fold the real byte delta into the shared savings counters, attributed to this interface.
-	boomcodec.AddHTTPSavingsFor(w.iface, origSize, len(encoded), false)
+	// Fold the real byte delta into the shared savings counters, attributed to this interface and
+	// its content type (w.contentType is the original plain body type we just BOOM-encoded).
+	boomcodec.AddHTTPSavingsFor(w.iface, origSize, len(encoded), false, w.contentType)
 
 	// Required BOOM response headers (docs/BOOM-HTTP-COMPRESSION-PIPELINE.md).
 	h := w.Header()

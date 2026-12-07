@@ -115,6 +115,47 @@ func AddHTTPSavings(originalBytes, compressedBytes int) {
 
 const maxInterfaces = 256
 
+// Content-type kinds the HTTP plane is broken down by. BOOM over HTTP compresses HTML/CSS/JS as
+// well as JSON, so the dashboard splits savings by kind rather than labelling everything "JSON".
+// Order is the canonical display order; "other" catches anything unclassified (xml, text, …).
+const (
+	kindJSON = iota
+	kindHTML
+	kindCSS
+	kindJS
+	kindOther
+	numKinds
+)
+
+// ContentKinds is the canonical ordered list of content-type bucket names (json|html|css|js|other).
+var ContentKinds = [numKinds]string{"json", "html", "css", "js", "other"}
+
+// ClassifyContentType maps a response Content-Type to one of the fixed kind buckets. Substring
+// match, case-insensitive; the order matters (javascript before the generic cases). An empty or
+// unrecognised type is "other".
+func ClassifyContentType(ct string) int {
+	ct = strings.ToLower(ct)
+	switch {
+	case strings.Contains(ct, "json"):
+		return kindJSON
+	case strings.Contains(ct, "javascript"), strings.Contains(ct, "ecmascript"):
+		return kindJS
+	case strings.Contains(ct, "css"):
+		return kindCSS
+	case strings.Contains(ct, "html"):
+		return kindHTML
+	default:
+		return kindOther
+	}
+}
+
+// TypeStat is one content-type bucket's cumulative BOOM accounting (a value snapshot).
+type TypeStat struct {
+	JSONBytes uint64
+	BoomBytes uint64
+	Payloads  uint64
+}
+
 // IfaceStat is one interface's cumulative BOOM accounting (a value snapshot).
 type IfaceStat struct {
 	JSONBytes   uint64 // counterfactual JSON (pre-BOOM) bytes
@@ -122,6 +163,16 @@ type IfaceStat struct {
 	Payloads    uint64 // measured BOOM payloads
 	Intercepted uint64 // backend-emitted BOOM bodies decoded here (accept/intercept)
 	Encoded     uint64 // bodies this middleware BOOM-encoded for a boom-capable client
+	// ByType breaks this interface's savings down per content-type (json|html|css|js|other). The
+	// per-type JSON/BOOM/Payloads sum EXACTLY to the aggregate above (every measurement lands in
+	// exactly one bucket), so the dashboard can show per-type boxes without double-counting.
+	ByType map[string]TypeStat
+}
+
+type typeCtr struct {
+	jsonBytes atomic.Uint64
+	boomBytes atomic.Uint64
+	payloads  atomic.Uint64
 }
 
 type ifaceCtr struct {
@@ -130,6 +181,7 @@ type ifaceCtr struct {
 	payloads    atomic.Uint64
 	intercepted atomic.Uint64
 	encoded     atomic.Uint64
+	byKind      [numKinds]typeCtr // per content-type sub-counters; sum == the aggregate above
 }
 
 var (
@@ -171,8 +223,10 @@ func ifaceFor(name string) *ifaceCtr {
 // the per-interface totals stay consistent — and both stay disjoint from the wire/control plane.
 // intercepted selects whether this was a backend-emitted BOOM body decoded here
 // (true, an accept/intercept) or a body this middleware BOOM-encoded for a boom-capable client
-// (false). A non-positive originalBytes is ignored (mirrors AddHTTPSavings).
-func AddHTTPSavingsFor(iface string, originalBytes, compressedBytes int, intercepted bool) {
+// (false). contentType is the ORIGINAL response Content-Type (pre-BOOM), used to attribute the
+// measurement to a content-type bucket (json|html|css|js|other). A non-positive originalBytes is
+// ignored (mirrors AddHTTPSavings).
+func AddHTTPSavingsFor(iface string, originalBytes, compressedBytes int, intercepted bool, contentType string) {
 	if originalBytes <= 0 {
 		return
 	}
@@ -186,6 +240,10 @@ func AddHTTPSavingsFor(iface string, originalBytes, compressedBytes int, interce
 	} else {
 		c.encoded.Add(1)
 	}
+	k := ClassifyContentType(contentType)
+	c.byKind[k].jsonBytes.Add(uint64(originalBytes))
+	c.byKind[k].boomBytes.Add(uint64(compressedBytes))
+	c.byKind[k].payloads.Add(1)
 }
 
 // InterfaceSavings returns a snapshot of every interface's cumulative savings.
@@ -194,12 +252,28 @@ func InterfaceSavings() map[string]IfaceStat {
 	defer ifaceMu.RUnlock()
 	out := make(map[string]IfaceStat, len(ifaceReg))
 	for k, c := range ifaceReg {
+		var bt map[string]TypeStat
+		for ki := 0; ki < numKinds; ki++ {
+			p := c.byKind[ki].payloads.Load()
+			if p == 0 {
+				continue // omit empty buckets to keep the snapshot/wire compact
+			}
+			if bt == nil {
+				bt = make(map[string]TypeStat, numKinds)
+			}
+			bt[ContentKinds[ki]] = TypeStat{
+				JSONBytes: c.byKind[ki].jsonBytes.Load(),
+				BoomBytes: c.byKind[ki].boomBytes.Load(),
+				Payloads:  p,
+			}
+		}
 		out[k] = IfaceStat{
 			JSONBytes:   c.jsonBytes.Load(),
 			BoomBytes:   c.boomBytes.Load(),
 			Payloads:    c.payloads.Load(),
 			Intercepted: c.intercepted.Load(),
 			Encoded:     c.encoded.Load(),
+			ByType:      bt,
 		}
 	}
 	return out

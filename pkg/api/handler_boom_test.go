@@ -31,6 +31,13 @@ func (f *fakeBoomReader) Interfaces(_ context.Context, _, _ string) (map[string]
 	out := map[string]*boomIface{}
 	for k, v := range f.ifaces {
 		cp := *v
+		if v.ByType != nil {
+			cp.ByType = map[string]*boomTypeStat{}
+			for tk, tv := range v.ByType {
+				tcp := *tv
+				cp.ByType[tk] = &tcp
+			}
+		}
 		out[k] = &cp
 	}
 	return out, nil
@@ -100,8 +107,13 @@ func TestBoomAggregatesInterfaces(t *testing.T) {
 	reader := &fakeBoomReader{
 		nodes: map[string]*boomNode{"mx01": {JSONBytes: 1000, BoomBytes: 400, Payloads: 10}},
 		ifaces: map[string]*boomIface{
-			"ggs-int.thetomtaylor.co.uk": {JSONBytes: 326593, BoomBytes: 43719, Payloads: 3, Intercepted: 3},
-			"ppr.br-int.betastream.net":  {JSONBytes: 358389, BoomBytes: 85744, Payloads: 2, Intercepted: 2},
+			"ggs-int.thetomtaylor.co.uk": {JSONBytes: 326593, BoomBytes: 43719, Payloads: 3, Intercepted: 3, ByType: map[string]*boomTypeStat{
+				"html": {JSONBytes: 300000, BoomBytes: 40000, Payloads: 2},
+				"css":  {JSONBytes: 26593, BoomBytes: 3719, Payloads: 1},
+			}},
+			"ppr.br-int.betastream.net": {JSONBytes: 358389, BoomBytes: 85744, Payloads: 2, Intercepted: 2, ByType: map[string]*boomTypeStat{
+				"html": {JSONBytes: 358389, BoomBytes: 85744, Payloads: 2},
+			}},
 		},
 	}
 	h := boomHandlerWith(boomMiddleware(), reader)
@@ -154,6 +166,44 @@ func TestBoomAggregatesInterfaces(t *testing.T) {
 	}
 	if out.SavedBytes < ifaceSaved {
 		t.Fatalf("headline savedBytes %d < interface-plane saved %d (headline must include all planes)", out.SavedBytes, ifaceSaved)
+	}
+
+	// Per-content-type split: the headline ByType buckets MUST sum EXACTLY to the interface (HTTP)
+	// plane total — every HTTP measurement lands in exactly one bucket, so no double-count.
+	var tj, tb, tp uint64
+	for _, ts := range out.ByType {
+		tj += ts.JSONBytes
+		tb += ts.BoomBytes
+		tp += ts.Payloads
+		if ts.SavedBytes != int64(ts.JSONBytes)-int64(ts.BoomBytes) {
+			t.Fatalf("type savedBytes not finalised: %#v", ts)
+		}
+	}
+	var ij, ib, ip uint64
+	for _, bi := range out.Interfaces {
+		ij += bi.JSONBytes
+		ib += bi.BoomBytes
+		ip += bi.Payloads
+	}
+	if tj != ij || tb != ib || tp != ip {
+		t.Fatalf("headline ByType sum (json=%d boom=%d pay=%d) != interface-plane total (json=%d boom=%d pay=%d)", tj, tb, tp, ij, ib, ip)
+	}
+	// html (658389/125744) + css (26593/3719) across both interfaces.
+	if out.ByType["html"] == nil || out.ByType["css"] == nil {
+		t.Fatalf("missing content-type buckets: %#v", out.ByType)
+	}
+	if out.ByType["html"].JSONBytes != 658389 || out.ByType["css"].JSONBytes != 26593 {
+		t.Fatalf("per-type aggregation wrong: html=%#v css=%#v", out.ByType["html"], out.ByType["css"])
+	}
+	// Top-interface callout = the highest saved-% interface (ggs ~86.6% beats ppr ~76.1%).
+	if out.TopInterface == nil {
+		t.Fatal("TopInterface not set")
+	}
+	if out.TopInterface.Name != "ggs-int.thetomtaylor.co.uk" {
+		t.Fatalf("TopInterface = %q, want ggs (highest saved-%%)", out.TopInterface.Name)
+	}
+	if out.TopInterface.SavedPct < 80 {
+		t.Fatalf("TopInterface savedPct = %f, want ~86.6", out.TopInterface.SavedPct)
 	}
 }
 

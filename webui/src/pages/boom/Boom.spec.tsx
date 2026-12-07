@@ -56,4 +56,43 @@ describe('<Boom />', () => {
     expect(getByTestId('boom-node-mx01')).toHaveTextContent('c0ffee123456')
     expect(getByTestId('boom-node-mx01')).toHaveTextContent('v3.7.17')
   })
+
+  it('renders per-content-type boxes, the largest-saving callout, and per-interface type badges', () => {
+    const withTypes: BoomResponse = {
+      ...sample,
+      jsonBytes: 685982,
+      boomBytes: 129863,
+      savedBytes: 556119,
+      savedPct: 36.2,
+      payloads: 15,
+      interfaces: {
+        'ggs-int.example': {
+          jsonBytes: 326593,
+          boomBytes: 43719,
+          savedBytes: 282874,
+          savedPct: 86.6,
+          payloads: 3,
+          intercepted: 3,
+          encoded: 0,
+          byType: { html: { jsonBytes: 300000, boomBytes: 40000, savedBytes: 260000, savedPct: 86.7, payloads: 2 } },
+        },
+      },
+      byType: {
+        html: { jsonBytes: 658389, boomBytes: 125744, savedBytes: 532645, savedPct: 80.9, payloads: 4 },
+        css: { jsonBytes: 26593, boomBytes: 3719, savedBytes: 22874, savedPct: 86.0, payloads: 1 },
+      },
+      topInterface: { name: 'ggs-int.example', savedBytes: 282874, savedPct: 86.6, jsonBytes: 326593, boomBytes: 43719, payloads: 3 },
+    }
+    vi.mocked(useBoom).mockReturnValue({ data: withTypes, error: undefined, isLoading: false })
+    const { getByTestId } = renderWithProviders(<Boom />)
+    // Per-content-type boxes (not just JSON).
+    expect(getByTestId('boom-bytype')).toBeInTheDocument()
+    expect(getByTestId('boom-type-html')).toHaveTextContent('HTML')
+    expect(getByTestId('boom-type-css')).toHaveTextContent('CSS')
+    // Largest-saving callout names the strongest interface.
+    expect(getByTestId('boom page')).toHaveTextContent('Largest saving')
+    expect(getByTestId('boom page')).toHaveTextContent('ggs-int.example')
+    // Per-interface content-type badges.
+    expect(getByTestId('boom-iface-types-ggs-int.example')).toHaveTextContent('HTML')
+  })
 })

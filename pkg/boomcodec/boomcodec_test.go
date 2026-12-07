@@ -117,3 +117,51 @@ func TestAddHTTPSavings(t *testing.T) {
 		t.Fatalf("AddHTTPSavings(0,0) should be a no-op")
 	}
 }
+
+// TestContentTypeClassification pins the json|html|css|js|other buckets.
+func TestContentTypeClassification(t *testing.T) {
+	cases := map[string]int{
+		"application/json":                kindJSON,
+		"application/json; charset=utf-8": kindJSON,
+		"text/html; charset=utf-8":        kindHTML,
+		"text/css":                        kindCSS,
+		"text/javascript":                 kindJS,
+		"application/javascript":          kindJS,
+		"application/ecmascript":          kindJS,
+		"image/png":                       kindOther,
+		"":                                kindOther,
+	}
+	for ct, want := range cases {
+		if got := ClassifyContentType(ct); got != want {
+			t.Fatalf("ClassifyContentType(%q) = %d, want %d", ct, got, want)
+		}
+	}
+}
+
+// TestAddHTTPSavingsForByType asserts the per-interface per-content-type buckets sum EXACTLY to the
+// interface aggregate (no double-count), across multiple content types.
+func TestAddHTTPSavingsForByType(t *testing.T) {
+	const iface = "bytype.example"
+	AddHTTPSavingsFor(iface, 10000, 2000, true, "text/html; charset=utf-8")
+	AddHTTPSavingsFor(iface, 4000, 1000, true, "text/css")
+	AddHTTPSavingsFor(iface, 6000, 1500, false, "application/javascript")
+	AddHTTPSavingsFor(iface, 8000, 900, true, "application/json")
+
+	s := InterfaceSavings()[iface]
+	if s.JSONBytes != 28000 || s.BoomBytes != 5400 || s.Payloads != 4 {
+		t.Fatalf("aggregate wrong: %#v", s)
+	}
+	var sj, sb, sp uint64
+	for _, ts := range s.ByType {
+		sj += ts.JSONBytes
+		sb += ts.BoomBytes
+		sp += ts.Payloads
+	}
+	if sj != s.JSONBytes || sb != s.BoomBytes || sp != s.Payloads {
+		t.Fatalf("per-type sum (%d/%d/%d) != aggregate (%d/%d/%d)", sj, sb, sp, s.JSONBytes, s.BoomBytes, s.Payloads)
+	}
+	if s.ByType["html"].JSONBytes != 10000 || s.ByType["css"].JSONBytes != 4000 ||
+		s.ByType["js"].JSONBytes != 6000 || s.ByType["json"].JSONBytes != 8000 {
+		t.Fatalf("per-type buckets wrong: %#v", s.ByType)
+	}
+}

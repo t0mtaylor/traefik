@@ -15,6 +15,16 @@ export type BoomNode = {
   version?: string
 }
 
+// One content-type bucket (json|html|css|js|other). The per-type entries of an interface (or of the
+// headline) sum exactly to its aggregate — BOOM over HTTP compresses HTML/CSS/JS, not only JSON.
+export type BoomTypeStat = {
+  jsonBytes: number
+  boomBytes: number
+  savedBytes: number
+  savedPct: number
+  payloads: number
+}
+
 // One interface (request Host: gamegearstation, ppr, betaradio, …) — aggregated swarm-wide across
 // both tiers. intercepted = backend-emitted BOOM accepted/decoded here; encoded = bodies this
 // middleware BOOM-encoded for a boom-capable client.
@@ -26,6 +36,17 @@ export type BoomIface = {
   payloads: number
   intercepted: number
   encoded: number
+  byType?: Record<string, BoomTypeStat>
+}
+
+// The highest saved-% interface, for the headline "largest saving" callout.
+export type BoomTopIface = {
+  name: string
+  savedBytes: number
+  savedPct: number
+  jsonBytes: number
+  boomBytes: number
+  payloads: number
 }
 
 export type BoomResponse = {
@@ -41,6 +62,10 @@ export type BoomResponse = {
   nodes: Record<string, BoomNode>
   // Per-interface (request Host) savings, aggregated swarm-wide across both tiers.
   interfaces?: Record<string, BoomIface>
+  // HTTP plane broken down per content-type (json|html|css|js|other), summed across interfaces.
+  byType?: Record<string, BoomTypeStat>
+  // The single highest saved-% interface (strongest result), for the headline callout.
+  topInterface?: BoomTopIface
   // The container/node/version that answered this request.
   servedBy?: API.ServedBy
   // usage maps each middleware name -> the routers that apply it (where it is used).

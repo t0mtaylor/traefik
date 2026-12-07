@@ -20,6 +20,19 @@ const (
 	BoomHTTPDefaultIfacePrefix = "boom:iface:"
 )
 
+// BoomSavingsTierPrefix derives the TIER-SCOPED node-savings key prefix
+// (boom:savings:<tier>:) from the base savings prefix and this instance's tier segment, so the
+// full per-node key is boom:savings:<tier>:<node>. Tier-scoping keeps the ext and int tiers from
+// colliding on the shared bare hostname key (which caused the dashboard's "Per node" rows to
+// flicker between tiers). The middleware publisher and the /api/boom reader both call this so they
+// always agree on the key space.
+func BoomSavingsTierPrefix(savingsPrefix, tierSeg string) string {
+	if savingsPrefix == "" {
+		savingsPrefix = BoomHTTPDefaultSavingsPrefix
+	}
+	return savingsPrefix + tierSeg + ":"
+}
+
 // BoomIfacePrefix derives the per-interface key prefix from the configured node-savings prefix,
 // so a custom SavingsPrefix carries through (boom:savings: -> boom:iface:). The middleware
 // publisher and the /api/boom reader both call this so they always agree on the key space.

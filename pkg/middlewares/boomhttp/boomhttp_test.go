@@ -121,6 +121,11 @@ func TestPerInterfaceAttribution(t *testing.T) {
 	if s.BoomBytes == 0 || s.JSONBytes <= s.BoomBytes {
 		t.Fatalf("ggs.example byte accounting wrong: json=%d boom=%d", s.JSONBytes, s.BoomBytes)
 	}
+	// The eligible body is application/json, so the savings land in the json content-type bucket and
+	// the per-type buckets sum to the interface aggregate.
+	if s.ByType["json"].Payloads < 1 || s.ByType["json"].JSONBytes != s.JSONBytes {
+		t.Fatalf("ggs.example json bucket not attributed: %#v", s.ByType)
+	}
 }
 
 func TestBelowMinLengthPassthrough(t *testing.T) {

@@ -3,7 +3,7 @@ import { ReactNode, useMemo } from 'react'
 
 import { MiddlewareUsagePanel } from 'components/MiddlewareUsage'
 import ServedByLine from 'components/ServedByLine'
-import useBoom, { BoomIface, BoomNode, BoomResponse } from 'hooks/use-boom'
+import useBoom, { BoomIface, BoomNode, BoomResponse, BoomTypeStat } from 'hooks/use-boom'
 import PageTitle from 'layout/PageTitle'
 
 const fmt = (n?: number): string => (typeof n === 'number' ? n.toLocaleString() : '—')
@@ -152,6 +152,50 @@ const NodeTile = ({ name, node }: { name: string; node: BoomNode }) => {
   )
 }
 
+// Canonical content-type display order + labels (json|html|css|js|other).
+const KIND_ORDER = ['json', 'html', 'css', 'js', 'other']
+const KIND_LABEL: Record<string, string> = { json: 'JSON', html: 'HTML', css: 'CSS', js: 'JS', other: 'Other' }
+
+const orderedTypes = (byType?: Record<string, BoomTypeStat>): [string, BoomTypeStat][] => {
+  if (!byType) return []
+  return KIND_ORDER.filter((k) => byType[k] && byType[k].payloads > 0).map((k): [string, BoomTypeStat] => [k, byType[k]])
+}
+
+// Compact per-content-type badges (e.g. "HTML 86%") — BOOM over HTTP is not just JSON.
+const TypeBadges = ({ byType, testid }: { byType?: Record<string, BoomTypeStat>; testid?: string }) => {
+  const types = orderedTypes(byType)
+  if (types.length === 0) return null
+  return (
+    <Flex css={{ gap: '$1', flexWrap: 'wrap' }} data-testid={testid}>
+      {types.map(([k, ts]) => (
+        <Badge key={k} variant="green" data-testid={`boom-typebadge-${k}`}>
+          {KIND_LABEL[k] || k} {pct(ts.savedPct)}
+        </Badge>
+      ))}
+    </Flex>
+  )
+}
+
+// A per-content-type stat box (bytes saved + % + payloads) for the live-totals breakdown.
+const TypeBox = ({ kind, ts }: { kind: string; ts: BoomTypeStat }) => (
+  <Card css={{ p: '$3', minWidth: 0 }} data-testid={`boom-type-${kind}`}>
+    <Flex direction="column" gap={1} css={{ minWidth: 0 }}>
+      <Flex align="center" css={{ gap: '$2' }}>
+        <Text css={{ color: '$grayBlue9', fontSize: '$1', textTransform: 'uppercase', letterSpacing: 0.2 }}>
+          {KIND_LABEL[kind] || kind}
+        </Text>
+        <Badge variant="green">{pct(ts.savedPct)}</Badge>
+      </Flex>
+      <Text css={{ fontSize: '$6', fontWeight: '$semiBold', color: '$hiContrast', wordBreak: 'break-word' }}>
+        {bytes(ts.savedBytes)}
+      </Text>
+      <Text css={{ color: '$grayBlue9', fontSize: '$1' }}>
+        {bytes(ts.jsonBytes)} → {bytes(ts.boomBytes)} · {fmt(ts.payloads)} payloads
+      </Text>
+    </Flex>
+  </Card>
+)
+
 const IfaceTile = ({ name, iface }: { name: string; iface: BoomIface }) => (
   <Card css={{ p: '$3', minWidth: 0 }} data-testid={`boom-iface-${name}`}>
     <Flex direction="column" gap={2} css={{ minWidth: 0 }}>
@@ -162,6 +206,7 @@ const IfaceTile = ({ name, iface }: { name: string; iface: BoomIface }) => (
         <Badge variant="green">accept/intercept {fmt(iface.intercepted)}</Badge>
         {iface.encoded > 0 && <Badge>encode {fmt(iface.encoded)}</Badge>}
       </Flex>
+      <TypeBadges byType={iface.byType} testid={`boom-iface-types-${name}`} />
       <Flex justify="between" css={{ gap: '$2' }}>
         <Text css={{ color: '$grayBlue9', fontSize: '$1' }}>JSON</Text>
         <Text css={{ fontFamily: 'monospace' }}>{bytes(iface.jsonBytes)}</Text>
@@ -217,11 +262,32 @@ export const BoomView = ({ data }: { data: BoomResponse }) => {
       <Flex direction="column" gap={2}>
         <H2 css={{ fontSize: '$5', color: '$headingDefault' }}>Live totals (cumulative, since task restart)</H2>
         <Grid css={{ gridTemplateColumns: autoGrid(190), gap: '$3' }}>
-          <StatTile emphasis label="Saved" value={bytes(data.savedBytes)} hint={`${pct(data.savedPct)} smaller than JSON`} />
-          <StatTile label="JSON bytes" value={bytes(data.jsonBytes)} hint="counterfactual JSON size" />
+          <StatTile emphasis label="Saved" value={bytes(data.savedBytes)} hint={`${pct(data.savedPct)} smaller than original`} />
+          <StatTile label="Original bytes" value={bytes(data.jsonBytes)} hint="pre-BOOM size (JSON/HTML/CSS/JS)" />
           <StatTile label="BOOM bytes" value={bytes(data.boomBytes)} hint="actual encoded size on the wire" />
-          <StatTile label="Payloads" value={fmt(data.payloads)} hint="measured encodes" />
+          <StatTile label="Payloads" value={fmt(data.payloads)} hint="node wire + per-interface HTTP" />
+          {data.topInterface && (
+            <StatTile
+              emphasis
+              label="Largest saving"
+              value={pct(data.topInterface.savedPct)}
+              hint={`${data.topInterface.name} · ${bytes(data.topInterface.savedBytes)} saved`}
+            />
+          )}
         </Grid>
+        {orderedTypes(data.byType).length > 0 && (
+          <Flex direction="column" gap={2}>
+            <Text css={{ color: '$grayBlue9', fontSize: '$2', lineHeight: 1.5 }}>
+              By content type (the HTTP termination/decode plane — BOOM compresses HTML/CSS/JS as well as JSON; these
+              sum to the per-interface total, not the full headline which also includes the typeless wire plane):
+            </Text>
+            <Grid css={{ gridTemplateColumns: autoGrid(190), gap: '$3' }} data-testid="boom-bytype">
+              {orderedTypes(data.byType).map(([k, ts]) => (
+                <TypeBox key={k} kind={k} ts={ts} />
+              ))}
+            </Grid>
+          </Flex>
+        )}
       </Flex>
 
       <Flex direction="column" gap={2}>

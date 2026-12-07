@@ -56,6 +56,17 @@ type boomNode struct {
 	Version   string `json:"version,omitempty"`
 }
 
+// boomTypeStat is one content-type bucket's (json|html|css|js|other) savings in the /api/boom
+// response. The per-type entries of an interface (or of the headline) sum EXACTLY to its
+// aggregate, so the dashboard can render per-type boxes/badges without double-counting.
+type boomTypeStat struct {
+	JSONBytes  uint64  `json:"jsonBytes"`
+	BoomBytes  uint64  `json:"boomBytes"`
+	SavedBytes int64   `json:"savedBytes"`
+	SavedPct   float64 `json:"savedPct"`
+	Payloads   uint64  `json:"payloads"`
+}
+
 // boomIface is one interface's (per request Host) savings in the /api/boom response, aggregated
 // swarm-wide + all tiers.
 type boomIface struct {
@@ -66,16 +77,26 @@ type boomIface struct {
 	Payloads    uint64  `json:"payloads"`
 	Intercepted uint64  `json:"intercepted"` // backend-emitted BOOM decoded/accounted here
 	Encoded     uint64  `json:"encoded"`     // bodies this middleware BOOM-encoded
+	// ByType splits this interface's savings per content-type (json|html|css|js|other).
+	ByType map[string]*boomTypeStat `json:"byType,omitempty"`
 }
 
 // boomIfaceWire mirrors one interface entry in the boom:iface:<tier>:<node> map the middleware
 // publishes.
 type boomIfaceWire struct {
-	JSONBytes   uint64 `json:"jsonBytes"`
-	BoomBytes   uint64 `json:"boomBytes"`
-	Payloads    uint64 `json:"payloads"`
-	Intercepted uint64 `json:"intercepted"`
-	Encoded     uint64 `json:"encoded"`
+	JSONBytes   uint64                  `json:"jsonBytes"`
+	BoomBytes   uint64                  `json:"boomBytes"`
+	Payloads    uint64                  `json:"payloads"`
+	Intercepted uint64                  `json:"intercepted"`
+	Encoded     uint64                  `json:"encoded"`
+	ByType      map[string]boomTypeWire `json:"byType,omitempty"`
+}
+
+// boomTypeWire mirrors one content-type bucket inside a published interface entry.
+type boomTypeWire struct {
+	JSONBytes uint64 `json:"jsonBytes"`
+	BoomBytes uint64 `json:"boomBytes"`
+	Payloads  uint64 `json:"payloads"`
 }
 
 // boomIfacePublishWire mirrors the full boom:iface:<tier>:<node> value.
@@ -100,10 +121,28 @@ type BOOMResponse struct {
 	// Interfaces maps each request-Host interface (gamegearstation, ppr, betaradio, …) to its
 	// cumulative BOOM accounting, aggregated swarm-wide across both tiers.
 	Interfaces map[string]*boomIface `json:"interfaces"`
+	// ByType is the HTTP termination/decode plane broken down per content-type (json|html|css|js|
+	// other), summed across every interface. BOOM over HTTP compresses HTML/CSS/JS too, not only
+	// JSON. These sum EXACTLY to the interface (HTTP) plane total — NOT to the full headline, which
+	// also includes the typeless wire/control plane (the per-node Savings heartbeats).
+	ByType map[string]*boomTypeStat `json:"byType,omitempty"`
+	// TopInterface is the single interface with the highest saved-% (the strongest result), surfaced
+	// so the best saving is visible in the headline rather than buried in the per-interface list.
+	TopInterface *boomTopIface `json:"topInterface,omitempty"`
 	// ServedBy identifies the container/node/version that answered THIS request.
 	ServedBy instanceinfo.ServedBy `json:"servedBy"`
 	// Usage maps each boomHttp middleware name -> the routers that apply it (config-derived).
 	Usage map[string][]MiddlewareUsage `json:"usage"`
+}
+
+// boomTopIface is the highest-saving interface, for the headline "largest saving" callout.
+type boomTopIface struct {
+	Name       string  `json:"name"`
+	SavedBytes int64   `json:"savedBytes"`
+	SavedPct   float64 `json:"savedPct"`
+	JSONBytes  uint64  `json:"jsonBytes"`
+	BoomBytes  uint64  `json:"boomBytes"`
+	Payloads   uint64  `json:"payloads"`
 }
 
 // boomReader is the minimal read-only valkey surface /api/boom needs (an interface so the test
@@ -150,11 +189,17 @@ func (h *Handler) getBOOM(rw http.ResponseWriter, request *http.Request) {
 	}
 	resp.Usage = selectUsage(h.middlewareUsage(), h.boomMiddlewareNames())
 
+	// The node-totals key is TIER-SCOPED (boom:savings:<tier>:<node>) so the int dashboard reads
+	// only int's per-node wire counters and never the ext tier's (the two used to collide on the
+	// bare hostname key, flickering the "Per node" rows between tiers). Must match the publisher's
+	// key (boomhttp New() uses the same dynamic.BoomSavingsTierPrefix + tier segment).
+	savingsPrefix := dynamic.BoomSavingsTierPrefix(conn.savingsPrefix, boomTierSeg())
+
 	reader := h.boomResolveReader(conn)
 	if reader != nil {
 		ctx, cancel := context.WithTimeout(request.Context(), 3*time.Second)
 		defer cancel()
-		if nodes, err := reader.Savings(ctx, conn.savingsPrefix); err != nil {
+		if nodes, err := reader.Savings(ctx, savingsPrefix); err != nil {
 			resp.Degraded = true
 			resp.Reason = "valkey unreachable: " + err.Error()
 		} else {
@@ -216,17 +261,38 @@ func (h *Handler) getBOOM(rw http.ResponseWriter, request *http.Request) {
 		bi.Payloads += s.Payloads
 		bi.Intercepted += s.Intercepted
 		bi.Encoded += s.Encoded
+		for k, ts := range s.ByType {
+			addBoomType(&bi.ByType, k, ts.JSONBytes, ts.BoomBytes, ts.Payloads)
+		}
 	}
-	for _, bi := range resp.Interfaces {
+
+	// resp.ByType = the HTTP plane per content-type, summed across interfaces (sums to the interface
+	// plane total, NOT the full headline, which also has the typeless wire plane).
+	resp.ByType = map[string]*boomTypeStat{}
+	var top *boomTopIface
+	for name, bi := range resp.Interfaces {
 		bi.SavedBytes = int64(bi.JSONBytes) - int64(bi.BoomBytes)
 		if bi.JSONBytes > 0 {
 			bi.SavedPct = float64(bi.SavedBytes) / float64(bi.JSONBytes) * 100
 		}
+		finalizeBoomTypes(bi.ByType)
 		// Fold the HTTP termination/decode plane into the headline (see the totals comment above).
 		resp.JSONBytes += bi.JSONBytes
 		resp.BoomBytes += bi.BoomBytes
 		resp.Payloads += bi.Payloads
+		for k, ts := range bi.ByType {
+			addBoomType(&resp.ByType, k, ts.JSONBytes, ts.BoomBytes, ts.Payloads)
+		}
+		// Track the strongest (highest saved-%) interface that actually saved bytes.
+		if bi.Payloads > 0 && bi.SavedBytes > 0 && (top == nil || bi.SavedPct > top.SavedPct) {
+			top = &boomTopIface{
+				Name: name, SavedBytes: bi.SavedBytes, SavedPct: bi.SavedPct,
+				JSONBytes: bi.JSONBytes, BoomBytes: bi.BoomBytes, Payloads: bi.Payloads,
+			}
+		}
 	}
+	finalizeBoomTypes(resp.ByType)
+	resp.TopInterface = top
 
 	// Finalise the headline now that BOTH planes are summed in.
 	resp.SavedBytes = int64(resp.JSONBytes) - int64(resp.BoomBytes)
@@ -238,6 +304,32 @@ func (h *Handler) getBOOM(rw http.ResponseWriter, request *http.Request) {
 
 	if err := json.NewEncoder(rw).Encode(resp); err != nil {
 		log.Ctx(request.Context()).Error().Err(err).Msg("failed to encode /api/boom response")
+	}
+}
+
+// addBoomType accumulates a per-content-type measurement into a lazily-initialised map (the raw
+// json/boom/payloads; SavedBytes/SavedPct are filled by finalizeBoomTypes once summing is done).
+func addBoomType(m *map[string]*boomTypeStat, kind string, jsonBytes, boomBytes, payloads uint64) {
+	if *m == nil {
+		*m = map[string]*boomTypeStat{}
+	}
+	ts := (*m)[kind]
+	if ts == nil {
+		ts = &boomTypeStat{}
+		(*m)[kind] = ts
+	}
+	ts.JSONBytes += jsonBytes
+	ts.BoomBytes += boomBytes
+	ts.Payloads += payloads
+}
+
+// finalizeBoomTypes computes SavedBytes/SavedPct for every content-type bucket in m.
+func finalizeBoomTypes(m map[string]*boomTypeStat) {
+	for _, ts := range m {
+		ts.SavedBytes = int64(ts.JSONBytes) - int64(ts.BoomBytes)
+		if ts.JSONBytes > 0 {
+			ts.SavedPct = float64(ts.SavedBytes) / float64(ts.JSONBytes) * 100
+		}
 	}
 }
 
@@ -282,7 +374,13 @@ func (h *Handler) boomConn() boomConn {
 		c.password = v
 	}
 	if c.node == "" {
-		if v := os.Getenv("BOOM_NODE"); v != "" {
+		// Match the publisher's node id (boomhttp resolveNode: instanceinfo.NodeName() first) so the
+		// local-counter overlay lands on the SAME per-node row the middleware publishes under. Falling
+		// straight to os.Hostname() would key the overlay by the container id (not the node hostname)
+		// and the overlay would never line up with the published boom:savings:<tier>:<node> row.
+		if n := instanceinfo.NodeName(); n != "" {
+			c.node = n
+		} else if v := os.Getenv("BOOM_NODE"); v != "" {
 			c.node = v
 		} else if hn, err := os.Hostname(); err == nil && hn != "" {
 			c.node = hn
@@ -465,6 +563,9 @@ func (r *valkeyBoomReader) Interfaces(ctx context.Context, prefix, excludeKey st
 			bi.Payloads += iw.Payloads
 			bi.Intercepted += iw.Intercepted
 			bi.Encoded += iw.Encoded
+			for k, tw := range iw.ByType {
+				addBoomType(&bi.ByType, k, tw.JSONBytes, tw.BoomBytes, tw.Payloads)
+			}
 		}
 	}
 	return out, nil
