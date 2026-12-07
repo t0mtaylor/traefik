@@ -19,11 +19,17 @@ import (
 // dashboard auth + host), strictly read-only against valkey (SCAN + GET only), and fail-soft —
 // a valkey outage returns a 200 with {"degraded": true, ...}, never a 500.
 //
-// It reports cumulative BOOM-vs-JSON byte savings, aggregated SWARM-WIDE by SCANning the
-// per-node keys boom:savings:<node> (JSON {jsonBytes,boomBytes,payloads}, published by the
-// boomhttp middleware's background goroutine) and overlaying THIS process's live counters
-// (boomcodec.Savings()) for its own node, so the local figure is always fresh and never
-// double-counted against its own (possibly stale) valkey key.
+// It reports cumulative BOOM-vs-JSON byte savings, aggregated SWARM-WIDE across TWO disjoint
+// planes so the headline counts every payload that passed THROUGH traefik:
+//   - WIRE / control plane: the per-node keys boom:savings:<node> (published from
+//     boomcodec.Savings()), with THIS process's live counters overlaid for its own node so the
+//     local figure is always fresh and never double-counted against its (possibly stale) key.
+//   - HTTP termination/decode plane: the tier-scoped keys boom:iface:<tier>:<node> (published
+//     from boomcodec.InterfaceSavings()), broken down per interface (request Host) — the bodies
+//     BOOM-encoded for a client or backend-emitted BOOM accounted on the way through, incl.
+//     html/css/js. Tier-scoped so ext/int never collide (unlike the hostname-keyed node key).
+// The headline Live totals = sum(wire nodes) + sum(http interfaces); the two planes are disjoint
+// counters in boomcodec, so the sum never double-counts.
 
 // boomSavingsScanCap bounds how many per-node keys we read, so the endpoint stays cheap.
 const boomSavingsScanCap = 10000
@@ -173,16 +179,17 @@ func (h *Handler) getBOOM(rw http.ResponseWriter, request *http.Request) {
 		}
 	}
 
-	// Totals = sum across nodes.
+	// Headline totals = the WIRE/control plane (sum across nodes) PLUS the HTTP termination/decode
+	// plane (sum across interfaces, folded in below). The two planes are disjoint counters in
+	// boomcodec (node keys carry only Savings(); interface keys carry only the HTTP plane), so
+	// adding them here counts every payload that passed THROUGH traefik — the bytes BOOM saved on
+	// the upstream->traefik and traefik->client legs, incl. html/css/js — with no double-count. The
+	// final SavedBytes/SavedPct are computed after the interface fold so the headline is complete.
 	for _, n := range resp.Nodes {
 		n.SavedBytes = int64(n.JSONBytes) - int64(n.BoomBytes)
 		resp.JSONBytes += n.JSONBytes
 		resp.BoomBytes += n.BoomBytes
 		resp.Payloads += n.Payloads
-	}
-	resp.SavedBytes = int64(resp.JSONBytes) - int64(resp.BoomBytes)
-	if resp.JSONBytes > 0 {
-		resp.SavedPct = float64(resp.SavedBytes) / float64(resp.JSONBytes) * 100
 	}
 
 	// Per-interface (per request Host) savings — aggregated swarm-wide across BOTH tiers from the
@@ -215,6 +222,16 @@ func (h *Handler) getBOOM(rw http.ResponseWriter, request *http.Request) {
 		if bi.JSONBytes > 0 {
 			bi.SavedPct = float64(bi.SavedBytes) / float64(bi.JSONBytes) * 100
 		}
+		// Fold the HTTP termination/decode plane into the headline (see the totals comment above).
+		resp.JSONBytes += bi.JSONBytes
+		resp.BoomBytes += bi.BoomBytes
+		resp.Payloads += bi.Payloads
+	}
+
+	// Finalise the headline now that BOTH planes are summed in.
+	resp.SavedBytes = int64(resp.JSONBytes) - int64(resp.BoomBytes)
+	if resp.JSONBytes > 0 {
+		resp.SavedPct = float64(resp.SavedBytes) / float64(resp.JSONBytes) * 100
 	}
 
 	resp.Enabled = conn.found || resp.Payloads > 0

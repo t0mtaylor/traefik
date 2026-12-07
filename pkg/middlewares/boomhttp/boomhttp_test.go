@@ -255,11 +255,11 @@ func TestBackendBoomAccountedNonBoomClient(t *testing.T) {
 	})
 	h := newTestMiddlewareCfg(t, next, func(c *dynamic.BoomHTTP) { c.AccountBackendBoom = true })
 
-	j0, b0, p0 := boomcodec.Savings()
+	j0, b0, p0 := boomcodec.HTTPSavings()
 	req := httptest.NewRequest(http.MethodGet, "/feed", nil) // no Accept-Encoding: boom
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	j1, b1, p1 := boomcodec.Savings()
+	j1, b1, p1 := boomcodec.HTTPSavings()
 
 	if p1-p0 != 1 {
 		t.Fatalf("payloads delta = %d, want 1", p1-p0)
@@ -308,12 +308,12 @@ func TestBackendBoomForwardedBoomClient(t *testing.T) {
 	})
 	h := newTestMiddlewareCfg(t, next, func(c *dynamic.BoomHTTP) { c.AccountBackendBoom = true })
 
-	j0, b0, p0 := boomcodec.Savings()
+	j0, b0, p0 := boomcodec.HTTPSavings()
 	req := httptest.NewRequest(http.MethodGet, "/feed", nil)
 	req.Header.Set("Accept-Encoding", "boom")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	j1, b1, p1 := boomcodec.Savings()
+	j1, b1, p1 := boomcodec.HTTPSavings()
 
 	if p1-p0 != 1 {
 		t.Fatalf("payloads delta = %d, want 1 (count exactly once)", p1-p0)
@@ -346,11 +346,11 @@ func TestBackendBoomNotAccountedWhenDisabled(t *testing.T) {
 	})
 	h := newTestMiddleware(t, next) // AccountBackendBoom defaults false
 
-	j0, b0, p0 := boomcodec.Savings()
+	j0, b0, p0 := boomcodec.HTTPSavings()
 	req := httptest.NewRequest(http.MethodGet, "/feed", nil) // no Accept-Encoding: boom
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	j1, b1, p1 := boomcodec.Savings()
+	j1, b1, p1 := boomcodec.HTTPSavings()
 
 	if p1-p0 != 0 || b1-b0 != 0 || j1-j0 != 0 {
 		t.Fatalf("savings moved while disabled: dpayloads=%d dboom=%d djson=%d", p1-p0, b1-b0, j1-j0)
@@ -372,11 +372,11 @@ func TestPlaintextJSONPassthroughWhenAccountingNotAsked(t *testing.T) {
 	})
 	h := newTestMiddlewareCfg(t, next, func(c *dynamic.BoomHTTP) { c.AccountBackendBoom = true })
 
-	j0, b0, p0 := boomcodec.Savings()
+	j0, b0, p0 := boomcodec.HTTPSavings()
 	req := httptest.NewRequest(http.MethodGet, "/data", nil) // no Accept-Encoding: boom
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	j1, b1, p1 := boomcodec.Savings()
+	j1, b1, p1 := boomcodec.HTTPSavings()
 
 	if p1-p0 != 0 || b1-b0 != 0 || j1-j0 != 0 {
 		t.Fatalf("savings moved on a plaintext passthrough: dpayloads=%d dboom=%d djson=%d", p1-p0, b1-b0, j1-j0)

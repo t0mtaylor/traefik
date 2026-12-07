@@ -28,10 +28,28 @@ import (
 )
 
 // Process-global savings counters. Atomics so any plane can read/add lock-free.
+//
+// TWO disjoint planes, kept separate so the /api/boom dashboard can sum them additively without
+// double-counting (see handler_boom.go):
+//   - WIRE / control plane: inter-instance BOOM payloads measured by Marshal. This is what the
+//     boomhttp publisher writes to boom:savings:<node> and what the per-node tiles show.
+//   - HTTP termination/decode plane: response bodies the boomhttp middleware BOOM-encoded for a
+//     client, or backend-emitted BOOM it accounted on the way through (every payload PASSING
+//     THROUGH traefik, incl. html/css/js). Recorded by AddHTTPSavings(For) and ALSO broken down
+//     per interface in the registry below; published per interface to boom:iface:<tier>:<node>.
+//
+// HTTP savings deliberately do NOT touch the wire counters: the dashboard headline is
+// sum(wire nodes) + sum(http interfaces), so conflating them here would double-count.
 var (
+	// WIRE / control plane (Marshal only).
 	jsonBytesCtr atomic.Uint64
 	boomBytesCtr atomic.Uint64
 	payloadsCtr  atomic.Uint64
+
+	// HTTP termination/decode plane (AddHTTPSavings / AddHTTPSavingsFor only).
+	httpJSONBytesCtr atomic.Uint64
+	httpBoomBytesCtr atomic.Uint64
+	httpPayloadsCtr  atomic.Uint64
 )
 
 // Marshal encodes v with BOOM and returns the BOOM bytes.
@@ -72,16 +90,18 @@ func Unmarshal(data []byte) (any, error) {
 
 // AddHTTPSavings records an already-measured compression result (e.g. from the boomhttp
 // middleware, which compresses response bodies directly rather than through Marshal) into the
-// same process savings counters, so byte savings made on the HTTP plane aggregate alongside the
-// codec's on the /api/boom dashboard. originalBytes is counted as the JSON (pre-compression)
-// size and compressedBytes as the BOOM size. A non-positive originalBytes is ignored.
+// HTTP termination/decode-plane counters — kept SEPARATE from the wire/control-plane counters so
+// the /api/boom headline can add the HTTP plane to the per-node wire plane without double-counting
+// (the HTTP bytes are surfaced to the dashboard via the per-interface registry, not Savings()).
+// originalBytes is counted as the JSON (pre-compression) size and compressedBytes as the BOOM
+// size. A non-positive originalBytes is ignored.
 func AddHTTPSavings(originalBytes, compressedBytes int) {
 	if originalBytes <= 0 {
 		return
 	}
-	jsonBytesCtr.Add(uint64(originalBytes))
-	boomBytesCtr.Add(uint64(compressedBytes))
-	payloadsCtr.Add(1)
+	httpJSONBytesCtr.Add(uint64(originalBytes))
+	httpBoomBytesCtr.Add(uint64(compressedBytes))
+	httpPayloadsCtr.Add(1)
 }
 
 // --- Per-interface (per-HTTP-host) savings registry -------------------------------------------
@@ -146,9 +166,10 @@ func ifaceFor(name string) *ifaceCtr {
 }
 
 // AddHTTPSavingsFor records an HTTP savings measurement AND attributes it to one interface
-// (iface, typically the request Host). It folds into the process-global counters via the same
-// accounting as AddHTTPSavings, so the global/per-node totals and the per-interface totals stay
-// consistent. intercepted selects whether this was a backend-emitted BOOM body decoded here
+// (iface, typically the request Host). It folds into the HTTP termination/decode-plane counters
+// via AddHTTPSavings AND into this interface's entry, so the global HTTP total (HTTPSavings) and
+// the per-interface totals stay consistent — and both stay disjoint from the wire/control plane.
+// intercepted selects whether this was a backend-emitted BOOM body decoded here
 // (true, an accept/intercept) or a body this middleware BOOM-encoded for a boom-capable client
 // (false). A non-positive originalBytes is ignored (mirrors AddHTTPSavings).
 func AddHTTPSavingsFor(iface string, originalBytes, compressedBytes int, intercepted bool) {
@@ -184,10 +205,19 @@ func InterfaceSavings() map[string]IfaceStat {
 	return out
 }
 
-// Savings returns the cumulative counters: total JSON (counterfactual) bytes, total BOOM bytes,
-// and the number of payloads measured.
+// Savings returns the cumulative WIRE / control-plane counters: total JSON (counterfactual)
+// bytes, total BOOM bytes, and the number of inter-instance payloads measured by Marshal. It does
+// NOT include HTTP termination/decode savings — those are returned by HTTPSavings (and broken down
+// by InterfaceSavings) so the dashboard can sum the two planes without double-counting.
 func Savings() (jsonBytes, boomBytes, payloads uint64) {
 	return jsonBytesCtr.Load(), boomBytesCtr.Load(), payloadsCtr.Load()
+}
+
+// HTTPSavings returns the cumulative HTTP termination/decode-plane counters: the bytes BOOM saved
+// on response bodies passing THROUGH traefik (encoded for a boom client, or backend-emitted BOOM
+// accounted on the way through), summed across every interface. Disjoint from Savings().
+func HTTPSavings() (jsonBytes, boomBytes, payloads uint64) {
+	return httpJSONBytesCtr.Load(), httpBoomBytesCtr.Load(), httpPayloadsCtr.Load()
 }
 
 // WireEnabled reports whether BOOM wire encoding is enabled for inter-instance background-plane

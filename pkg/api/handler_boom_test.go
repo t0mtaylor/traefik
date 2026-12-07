@@ -120,6 +120,41 @@ func TestBoomAggregatesInterfaces(t *testing.T) {
 	if ggs.Intercepted != 3 {
 		t.Fatalf("ggs intercepted = %d, want 3", ggs.Intercepted)
 	}
+
+	// Regression (the fix): the headline Live totals MUST equal the WIRE/node plane PLUS the HTTP
+	// termination/decode (per-interface) plane — not just the per-node counters, which under-count
+	// so badly that the per-interface section alone can exceed the headline. Verify against the
+	// response's OWN per-plane breakdown so the assertion is immune to shared-global-counter
+	// contamination from sibling api tests (which can add a local-node overlay).
+	var nodeSaved, ifaceSaved int64
+	var sumJSON, sumBoom, sumPayloads uint64
+	for _, n := range out.Nodes {
+		nodeSaved += n.SavedBytes
+		sumJSON += n.JSONBytes
+		sumBoom += n.BoomBytes
+		sumPayloads += n.Payloads
+	}
+	for _, bi := range out.Interfaces {
+		ifaceSaved += bi.SavedBytes
+		sumJSON += bi.JSONBytes
+		sumBoom += bi.BoomBytes
+		sumPayloads += bi.Payloads
+	}
+	if out.JSONBytes != sumJSON || out.BoomBytes != sumBoom || out.Payloads != sumPayloads {
+		t.Fatalf("headline != sum(nodes)+sum(interfaces): headline json=%d boom=%d pay=%d; summed json=%d boom=%d pay=%d",
+			out.JSONBytes, out.BoomBytes, out.Payloads, sumJSON, sumBoom, sumPayloads)
+	}
+	if out.SavedBytes != nodeSaved+ifaceSaved {
+		t.Fatalf("headline savedBytes = %d, want node %d + interface %d = %d", out.SavedBytes, nodeSaved, ifaceSaved, nodeSaved+ifaceSaved)
+	}
+	// The interface (HTTP termination/decode) plane must actually contribute, and the headline must
+	// never be less than that plane alone — the exact bug this guards against.
+	if ifaceSaved <= 0 {
+		t.Fatalf("interface plane contributed nothing (%d); headline would miss the pass-through savings", ifaceSaved)
+	}
+	if out.SavedBytes < ifaceSaved {
+		t.Fatalf("headline savedBytes %d < interface-plane saved %d (headline must include all planes)", out.SavedBytes, ifaceSaved)
+	}
 }
 
 func TestBoomFailSoftOnValkeyError(t *testing.T) {
