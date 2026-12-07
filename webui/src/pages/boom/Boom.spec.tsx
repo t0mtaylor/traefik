@@ -82,6 +82,19 @@ describe('<Boom />', () => {
         css: { jsonBytes: 26593, boomBytes: 3719, savedBytes: 22874, savedPct: 86.0, payloads: 1 },
       },
       topInterface: { name: 'ggs-int.example', savedBytes: 282874, savedPct: 86.6, jsonBytes: 326593, boomBytes: 43719, payloads: 3 },
+      windows: [
+        {
+          label: '10m', windowSeconds: 600, jsonBytes: 2000, boomBytes: 400, savedBytes: 1600, savedPct: 80, payloads: 4,
+          covered: true, byType: { html: { jsonBytes: 2000, boomBytes: 400, savedBytes: 1600, savedPct: 80, payloads: 4 } },
+        },
+        {
+          label: '1h', windowSeconds: 3600, jsonBytes: 4000, boomBytes: 800, savedBytes: 3200, savedPct: 80, payloads: 8,
+          covered: true, partial: true, byType: { html: { jsonBytes: 4000, boomBytes: 800, savedBytes: 3200, savedPct: 80, payloads: 8 } },
+        },
+        { label: '1d', windowSeconds: 86400, jsonBytes: 0, boomBytes: 0, savedBytes: 0, savedPct: 0, payloads: 0, covered: false },
+        { label: '1w', windowSeconds: 604800, jsonBytes: 0, boomBytes: 0, savedBytes: 0, savedPct: 0, payloads: 0, covered: false },
+        { label: '1month', windowSeconds: 2592000, jsonBytes: 0, boomBytes: 0, savedBytes: 0, savedPct: 0, payloads: 0, covered: false },
+      ],
     }
     vi.mocked(useBoom).mockReturnValue({ data: withTypes, error: undefined, isLoading: false })
     const { getByTestId } = renderWithProviders(<Boom />)
@@ -105,5 +118,15 @@ describe('<Boom />', () => {
 
     // Per-node (wire) rows carry an honest typeless badge, NOT a faked per-type split.
     expect(getByTestId('boom-node-wire-mx01')).toHaveTextContent('wire (typeless)')
+
+    // Rolling windows (10m/1h/1d/1w/1month), distinct from the cumulative Live totals.
+    expect(getByTestId('boom page')).toHaveTextContent('Rolling windows')
+    expect(getByTestId('boom-windows')).toBeInTheDocument()
+    expect(getByTestId('boom-window-10m')).toHaveTextContent('Last 10 min')
+    expect(getByTestId('boom-window-10m-types')).toHaveTextContent('HTML')
+    // 1h window under-reports (less than a full window of history) -> partial marker.
+    expect(getByTestId('boom-window-1h-partial')).toHaveTextContent('partial')
+    // 1d has no spanning data yet -> renders em dash, not a fake zero headline.
+    expect(getByTestId('boom-window-1d-empty')).toHaveTextContent('—')
   })
 })

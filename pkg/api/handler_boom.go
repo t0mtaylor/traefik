@@ -129,6 +129,12 @@ type BOOMResponse struct {
 	// TopInterface is the single interface with the highest saved-% (the strongest result), surfaced
 	// so the best saving is visible in the headline rather than buried in the per-interface list.
 	TopInterface *boomTopIface `json:"topInterface,omitempty"`
+	// Windows are the ROLLING-window savings (10m/1h/1d/1w/1month) = cumulative now - cumulative at
+	// (now - window), each broken down like the cumulative view (headline + byType + interfaces +
+	// nodes). Distinct from the cumulative-since-restart totals above. Powered by the persisted
+	// time series (valkey boom:hist + the shared per-node snapshot files); fail-soft (a window with
+	// no spanning data has covered=false and the UI shows "—").
+	Windows []*boomWindow `json:"windows,omitempty"`
 	// ServedBy identifies the container/node/version that answered THIS request.
 	ServedBy instanceinfo.ServedBy `json:"servedBy"`
 	// Usage maps each boomHttp middleware name -> the routers that apply it (config-derived).
@@ -155,6 +161,9 @@ type boomReader interface {
 	// non-empty, is skipped so the caller can overlay its own fresh local counters without
 	// double-counting its (possibly stale) published key.
 	Interfaces(ctx context.Context, prefix, excludeKey string) (map[string]*boomIface, error)
+	// History SCANs <prefix>* (the boom:hist: space) and returns each node's persisted rolling-window
+	// time series (the hot valkey copy), keyed by node id. Fail-soft.
+	History(ctx context.Context, prefix string) (map[string][]boomHistPoint, error)
 	Close() error
 }
 
@@ -168,6 +177,7 @@ type boomConn struct {
 	db            int
 	savingsPrefix string
 	node          string // this node's id, for the local-counter overlay
+	historyDir    string // shared-fs dir holding the durable per-node window snapshots
 	found         bool   // a BoomHTTP middleware was found in the runtime config
 }
 
@@ -211,7 +221,11 @@ func (h *Handler) getBOOM(rw http.ResponseWriter, request *http.Request) {
 	}
 
 	// Overlay THIS node's live counters (authoritative and fresh) over any value SCANned from
-	// valkey for the same node, so the local figure is never stale or double-counted.
+	// valkey for the same node, so the local figure is never stale or double-counted. (resp.Nodes
+	// is never nil for the live reader, but a reader returning a nil map must not panic the overlay.)
+	if resp.Nodes == nil {
+		resp.Nodes = map[string]*boomNode{}
+	}
 	if localPayloads > 0 || resp.Nodes[conn.node] != nil {
 		resp.Nodes[conn.node] = &boomNode{
 			JSONBytes:  localJSON,
@@ -300,6 +314,31 @@ func (h *Handler) getBOOM(rw http.ResponseWriter, request *http.Request) {
 		resp.SavedPct = float64(resp.SavedBytes) / float64(resp.JSONBytes) * 100
 	}
 
+	// Rolling windows (10m/1h/1d/1w/1month): difference the persisted cumulative time series,
+	// merged swarm-wide from BOTH the valkey hot copy (boom:hist:<tier>:<node>) AND the durable
+	// per-node snapshot files on the shared mount. Fully independent of and fail-soft to the
+	// cumulative view above — if neither source is readable the windows are present but uncovered
+	// (UI shows "—"); the cumulative totals and the request hot path are never affected.
+	histSeries := map[string][]boomHistPoint{}
+	if reader != nil {
+		histPrefix := dynamic.BoomHistTierPrefix(conn.savingsPrefix, boomTierSeg())
+		hctx, hcancel := context.WithTimeout(request.Context(), 3*time.Second)
+		if vs, err := reader.History(hctx, histPrefix); err == nil {
+			for node, pts := range vs {
+				histSeries[node] = append(histSeries[node], pts...)
+			}
+		}
+		hcancel()
+	}
+	for node, pts := range readBoomHistoryDir(conn.historyDir, boomTierSeg()) {
+		histSeries[node] = append(histSeries[node], pts...)
+	}
+	merged := make(map[string][]boomHistPoint, len(histSeries))
+	for node, pts := range histSeries {
+		merged[node] = mergeBoomHistSeries(pts)
+	}
+	resp.Windows = computeBoomWindows(time.Now().Unix(), merged, boomWindowSpecs)
+
 	resp.Enabled = conn.found || resp.Payloads > 0
 
 	if err := json.NewEncoder(rw).Encode(resp); err != nil {
@@ -356,6 +395,7 @@ func (h *Handler) boomConn() boomConn {
 				c.savingsPrefix = b.SavingsPrefix
 			}
 			c.node = b.Node
+			c.historyDir = b.HistoryDir
 			break // first BoomHTTP middleware wins
 		}
 	}
@@ -387,6 +427,14 @@ func (h *Handler) boomConn() boomConn {
 		} else {
 			c.node = "unknown"
 		}
+	}
+	// History dir: env override, else the config value, else the shared default — so the dashboard
+	// reads the same per-node snapshot files the publisher writes.
+	if v := os.Getenv("BOOM_HISTORY_DIR"); v != "" {
+		c.historyDir = v
+	}
+	if c.historyDir == "" {
+		c.historyDir = dynamic.BoomHTTPDefaultHistoryDir
 	}
 	return c
 }
@@ -567,6 +615,56 @@ func (r *valkeyBoomReader) Interfaces(ctx context.Context, prefix, excludeKey st
 				addBoomType(&bi.ByType, k, tw.JSONBytes, tw.BoomBytes, tw.Payloads)
 			}
 		}
+	}
+	return out, nil
+}
+
+// History SCANs <prefix>* (the boom:hist: space) and GETs each node's persisted series in a
+// pipeline. The node id is the key suffix after the prefix; the value is a boomHistFile whose three
+// tiers are flattened into the node's series (the caller merges with the durable files).
+func (r *valkeyBoomReader) History(ctx context.Context, prefix string) (map[string][]boomHistPoint, error) {
+	var keys []string
+	var cursor uint64
+	for len(keys) < boomSavingsScanCap {
+		batch, next, err := r.c.Scan(ctx, cursor, prefix+"*", 256).Result()
+		if err != nil {
+			return nil, err
+		}
+		keys = append(keys, batch...)
+		cursor = next
+		if cursor == 0 {
+			break
+		}
+	}
+	out := map[string][]boomHistPoint{}
+	if len(keys) == 0 {
+		return out, nil
+	}
+
+	pipe := r.c.Pipeline()
+	cmds := make([]*redis.StringCmd, len(keys))
+	for i, k := range keys {
+		cmds[i] = pipe.Get(ctx, k)
+	}
+	_, _ = pipe.Exec(ctx)
+
+	for i, k := range keys {
+		val, err := cmds[i].Result()
+		if err != nil {
+			continue
+		}
+		var hf boomHistFile
+		if json.Unmarshal([]byte(val), &hf) != nil {
+			continue
+		}
+		node := hf.Node
+		if node == "" {
+			node = k[len(prefix):]
+		}
+		if node == "" {
+			continue
+		}
+		addHistFileToSeries(out, node, hf)
 	}
 	return out, nil
 }

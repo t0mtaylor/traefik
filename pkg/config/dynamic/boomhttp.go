@@ -18,6 +18,21 @@ const (
 	// swarm-wide by /api/boom. Kept separate + tier-scoped from the node-totals key so the ext and
 	// int tiers never collide on the same key (they share the hostname-keyed node-totals key).
 	BoomHTTPDefaultIfacePrefix = "boom:iface:"
+	// BoomHTTPDefaultHistPrefix is the valkey key prefix the middleware publishes this node's
+	// ROLLING-WINDOW time series (cumulative snapshots) under (boom:hist:<tier>:<node>), the HOT
+	// recent-bucket layer read by /api/boom to compute 10m/1h/1d/1w/1month windows. Tier-scoped like
+	// the iface key. The durable long-history copy lives on the shared filesystem (see HistoryDir).
+	BoomHTTPDefaultHistPrefix = "boom:hist:"
+	// BoomHTTPDefaultHistoryDir is the shared (GFS) directory where each node writes its OWN durable
+	// rolling-window snapshot (boom-savings-history.<node>.json), so the day/week/month history
+	// survives a valkey flush/restart and is shared across all traefik instances. It is the same
+	// mount traefik already uses for the real-ip cache (my-traefik-real-ip writes real-ip-cache.json
+	// here), so the path is known-writable from every node.
+	BoomHTTPDefaultHistoryDir = "/media/gfs/ptmx/traefik/cache"
+	// BoomHistoryFilePrefix + "<node>.json" is the per-node durable snapshot filename. Each node
+	// writes ONLY its own file (atomically: temp + rename), and the dashboard MERGES every node's
+	// file on read — so there is never a read-modify-write race on one shared file.
+	BoomHistoryFilePrefix = "boom-savings-history."
 )
 
 // BoomSavingsTierPrefix derives the TIER-SCOPED node-savings key prefix
@@ -31,6 +46,18 @@ func BoomSavingsTierPrefix(savingsPrefix, tierSeg string) string {
 		savingsPrefix = BoomHTTPDefaultSavingsPrefix
 	}
 	return savingsPrefix + tierSeg + ":"
+}
+
+// BoomHistTierPrefix derives the TIER-SCOPED rolling-window history key prefix
+// (boom:hist:<tier>:) from the configured node-savings prefix and this instance's tier segment, so
+// the full per-node key is boom:hist:<tier>:<node>. Tier-scoped like the iface key so ext and int
+// never collide. The middleware publisher and the /api/boom reader both call this.
+func BoomHistTierPrefix(savingsPrefix, tierSeg string) string {
+	base := BoomHTTPDefaultHistPrefix
+	if savingsPrefix != "" && strings.Contains(savingsPrefix, "savings") {
+		base = strings.Replace(savingsPrefix, "savings", "hist", 1)
+	}
+	return base + tierSeg + ":"
 }
 
 // BoomIfacePrefix derives the per-interface key prefix from the configured node-savings prefix,
@@ -104,6 +131,10 @@ type BoomHTTP struct {
 	SavingsPrefix string `json:"savingsPrefix,omitempty" toml:"savingsPrefix,omitempty" yaml:"savingsPrefix,omitempty" export:"true"`
 	// Node overrides the node id in the savings key (defaults to env BOOM_NODE then hostname).
 	Node string `json:"node,omitempty" toml:"node,omitempty" yaml:"node,omitempty" export:"true"`
+	// HistoryDir is the shared-filesystem directory for the durable rolling-window snapshot
+	// (boom-savings-history.<node>.json). Empty disables the durable file (valkey-only history).
+	// Defaults to BoomHTTPDefaultHistoryDir.
+	HistoryDir string `json:"historyDir,omitempty" toml:"historyDir,omitempty" yaml:"historyDir,omitempty" export:"true"`
 }
 
 // SetDefaults sets the default values for a BoomHTTP middleware.
@@ -112,6 +143,7 @@ func (b *BoomHTTP) SetDefaults() {
 	b.MinLength = BoomHTTPDefaultMinLength
 	b.Types = append([]string(nil), BoomHTTPDefaultTypes...)
 	b.SavingsPrefix = BoomHTTPDefaultSavingsPrefix
+	b.HistoryDir = BoomHTTPDefaultHistoryDir
 }
 
 // DeepCopyInto is a deepcopy function, copying the receiver, writing into out. in must be non-nil.

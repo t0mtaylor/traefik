@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
 
@@ -12,6 +14,51 @@ import (
 	"github.com/traefik/traefik/v3/pkg/boomcodec"
 	"github.com/traefik/traefik/v3/pkg/config/dynamic"
 )
+
+// TestHistoryUpsertBucket checks bucket replace (same bucket), append (new bucket) and cap trim.
+func TestHistoryUpsertBucket(t *testing.T) {
+	var tier []histPoint
+	tier = upsertBucket(tier, histPoint{T: 1000, W: histCounts{J: 1}}, 60, 2) // bucket 960
+	tier = upsertBucket(tier, histPoint{T: 1010, W: histCounts{J: 2}}, 60, 2) // same bucket 960 -> replace
+	if len(tier) != 1 || tier[0].T != 960 || tier[0].W.J != 2 {
+		t.Fatalf("same-bucket replace failed: %#v", tier)
+	}
+	tier = upsertBucket(tier, histPoint{T: 1070, W: histCounts{J: 3}}, 60, 2) // bucket 1020 -> append
+	tier = upsertBucket(tier, histPoint{T: 1130, W: histCounts{J: 4}}, 60, 2) // bucket 1080 -> append + trim
+	if len(tier) != 2 || tier[0].T != 1020 || tier[1].T != 1080 {
+		t.Fatalf("append+trim failed: %#v", tier)
+	}
+}
+
+// TestHistoryFilePersistAndCarry writes a per-node snapshot atomically and verifies a fresh
+// recorder reloads it and recovers the carry baseline (so the series continues across restart).
+func TestHistoryFilePersistAndCarry(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, dynamic.BoomHistoryFilePrefix+"mx01.json")
+	r := &historyRecorder{node: "mx01", tier: "int", dir: dir, file: file}
+	r.min = []histPoint{{
+		T: 960, W: histCounts{J: 100, B: 20, P: 1},
+		I: map[string]histIface{"ggs.example": {J: 1000, B: 200, P: 2, T: map[string]histCounts{"html": {J: 1000, B: 200, P: 2}}}},
+	}}
+	hf := histFile{Node: "mx01", Tier: "int", Updated: 960, Min: r.min}
+	b, err := json.Marshal(hf)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	r.writeFile(b)
+	if _, err := os.Stat(file); err != nil {
+		t.Fatalf("snapshot not written: %v", err)
+	}
+
+	r2 := &historyRecorder{node: "mx01", tier: "int", dir: dir, file: file}
+	r2.load()
+	if r2.carry.W.J != 100 {
+		t.Fatalf("carry wire not recovered: %#v", r2.carry.W)
+	}
+	if r2.carry.I["ggs.example"].J != 1000 || r2.carry.I["ggs.example"].T["html"].J != 1000 {
+		t.Fatalf("carry iface/byType not recovered: %#v", r2.carry.I)
+	}
+}
 
 // eligibleJSONBody builds a repetitive JSON array that is well over MinLength and compresses
 // substantially under BOOM (uniform object array → columnar encode).

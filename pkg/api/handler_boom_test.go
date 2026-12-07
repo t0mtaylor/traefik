@@ -7,15 +7,24 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/traefik/traefik/v3/pkg/config/dynamic"
 	"github.com/traefik/traefik/v3/pkg/config/runtime"
 )
 
 type fakeBoomReader struct {
-	nodes  map[string]*boomNode
-	ifaces map[string]*boomIface
-	err    error
+	nodes   map[string]*boomNode
+	ifaces  map[string]*boomIface
+	history map[string][]boomHistPoint
+	err     error
+}
+
+func (f *fakeBoomReader) History(_ context.Context, _ string) (map[string][]boomHistPoint, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.history, nil
 }
 
 func (f *fakeBoomReader) Savings(_ context.Context, _ string) (map[string]*boomNode, error) {
@@ -217,6 +226,154 @@ func TestBoomFailSoftOnValkeyError(t *testing.T) {
 	}
 	if !out.Enabled {
 		t.Fatal("enabled should still be true (middleware configured) even when degraded")
+	}
+}
+
+// histPt builds a cumulative snapshot with a wire plane and one interface (ggs.example) whose
+// savings are all html, for the window tests.
+func histPt(t int64, wj, wb, wp, ij, ib, ip uint64) boomHistPoint {
+	return boomHistPoint{
+		T: t,
+		W: boomHistCounts{J: wj, B: wb, P: wp},
+		I: map[string]boomHistIface{
+			"ggs.example": {J: ij, B: ib, P: ip, T: map[string]boomHistCounts{"html": {J: ij, B: ib, P: ip}}},
+		},
+	}
+}
+
+func windowByLabel(ws []*boomWindow, label string) *boomWindow {
+	for _, w := range ws {
+		if w.Label == label {
+			return w
+		}
+	}
+	return nil
+}
+
+// TestComputeBoomWindows differences a persisted series and checks the window math, the headline
+// identity per window (headline == node wire + interface http), the per-type sum, and the
+// covered/partial flags.
+func TestComputeBoomWindows(t *testing.T) {
+	const now = int64(10000)
+	series := map[string][]boomHistPoint{
+		"mx01": {
+			histPt(now-3600, 100, 20, 1, 1000, 200, 2), // 1h ago
+			histPt(now-600, 300, 60, 3, 3000, 600, 6),  // 10m ago
+			histPt(now, 500, 100, 5, 5000, 1000, 10),   // now
+		},
+	}
+	ws := computeBoomWindows(now, series, boomWindowSpecs)
+	if len(ws) != 5 {
+		t.Fatalf("want 5 windows, got %d", len(ws))
+	}
+	if ws[0].Label != "10m" || ws[4].Label != "1month" {
+		t.Fatalf("window order wrong: %s..%s", ws[0].Label, ws[4].Label)
+	}
+
+	checkIdentity := func(w *boomWindow) {
+		t.Helper()
+		var nj, nb uint64
+		for _, n := range w.Nodes {
+			nj += n.JSONBytes
+			nb += n.BoomBytes
+		}
+		var ij, ib, tj uint64
+		for _, bi := range w.Interfaces {
+			ij += bi.JSONBytes
+			ib += bi.BoomBytes
+		}
+		for _, ts := range w.ByType {
+			tj += ts.JSONBytes
+		}
+		if w.JSONBytes != nj+ij || w.BoomBytes != nb+ib {
+			t.Fatalf("%s headline != nodes+ifaces: head %d/%d vs %d/%d", w.Label, w.JSONBytes, w.BoomBytes, nj+ij, nb+ib)
+		}
+		if tj != ij {
+			t.Fatalf("%s byType sum %d != interface plane %d", w.Label, tj, ij)
+		}
+	}
+
+	w10 := windowByLabel(ws, "10m")
+	// 10m past = the 10m-ago point: wire delta {200,40,2}, ggs delta {2000,400,4}.
+	if w10.JSONBytes != 2200 || w10.SavedBytes != 1760 || w10.Payloads != 6 {
+		t.Fatalf("10m wrong: json=%d saved=%d pay=%d", w10.JSONBytes, w10.SavedBytes, w10.Payloads)
+	}
+	if !w10.Covered || w10.Partial {
+		t.Fatalf("10m should be covered & not partial: covered=%v partial=%v", w10.Covered, w10.Partial)
+	}
+	if w10.ByType["html"] == nil || w10.ByType["html"].SavedBytes != 1600 {
+		t.Fatalf("10m html bucket wrong: %#v", w10.ByType["html"])
+	}
+	if w10.Nodes["mx01"] == nil || w10.Nodes["mx01"].JSONBytes != 200 {
+		t.Fatalf("10m node wire wrong: %#v", w10.Nodes["mx01"])
+	}
+	if w10.Interfaces["ggs.example"] == nil || w10.Interfaces["ggs.example"].JSONBytes != 2000 {
+		t.Fatalf("10m iface wrong: %#v", w10.Interfaces["ggs.example"])
+	}
+	checkIdentity(w10)
+
+	w1h := windowByLabel(ws, "1h")
+	// 1h past = the 1h-ago point: wire {400,80,4}, ggs {4000,800,8}.
+	if w1h.JSONBytes != 4400 || w1h.SavedBytes != 3520 || w1h.Payloads != 12 || !w1h.Covered || w1h.Partial {
+		t.Fatalf("1h wrong: json=%d saved=%d pay=%d covered=%v partial=%v", w1h.JSONBytes, w1h.SavedBytes, w1h.Payloads, w1h.Covered, w1h.Partial)
+	}
+	checkIdentity(w1h)
+
+	// 1d/1w/1month: the series only reaches ~1h back, so these are PARTIAL (oldest point used) and
+	// equal the since-oldest delta, but still covered=true (there IS data to show).
+	for _, lbl := range []string{"1d", "1w", "1month"} {
+		w := windowByLabel(ws, lbl)
+		if !w.Covered || !w.Partial {
+			t.Fatalf("%s should be covered+partial: covered=%v partial=%v", lbl, w.Covered, w.Partial)
+		}
+		if w.SavedBytes != 3520 {
+			t.Fatalf("%s saved = %d, want 3520 (since-oldest)", lbl, w.SavedBytes)
+		}
+		checkIdentity(w)
+	}
+}
+
+// TestMergeBoomHistSeries dedupes identical buckets (valkey + file carry the same bucket).
+func TestMergeBoomHistSeries(t *testing.T) {
+	a := []boomHistPoint{histPt(100, 0, 0, 0, 10, 2, 1), histPt(200, 0, 0, 0, 20, 4, 2)}
+	b := []boomHistPoint{histPt(200, 0, 0, 0, 20, 4, 2), histPt(300, 0, 0, 0, 30, 6, 3)}
+	m := mergeBoomHistSeries(a, b)
+	if len(m) != 3 {
+		t.Fatalf("want 3 deduped points, got %d: %#v", len(m), m)
+	}
+	for i := 1; i < len(m); i++ {
+		if m[i].T <= m[i-1].T {
+			t.Fatalf("not sorted ascending by T: %#v", m)
+		}
+	}
+}
+
+// TestBoomWindowsFromReader wires the fake reader's History through getBOOM and asserts the windows
+// land in the response.
+func TestBoomWindowsFromReader(t *testing.T) {
+	t.Setenv("BOOM_HISTORY_DIR", t.TempDir()) // empty dir: windows come only from the (fake) valkey series
+	now := time.Now().Unix()
+	reader := &fakeBoomReader{
+		history: map[string][]boomHistPoint{
+			// An older point (2h ago) and a fresh point (now): every window's "then" cumulative is the
+			// 2h-ago point, so each window delta = latest-older = {4000,800,8}.
+			"mx01": {
+				histPt(now-7200, 0, 0, 0, 1000, 200, 2),
+				histPt(now, 0, 0, 0, 5000, 1000, 10),
+			},
+		},
+	}
+	h := boomHandlerWith(boomMiddleware(), reader)
+	out := doBoom(t, h)
+	if len(out.Windows) != 5 {
+		t.Fatalf("want 5 windows, got %d", len(out.Windows))
+	}
+	w := windowByLabel(out.Windows, "1h")
+	if w == nil || w.SavedBytes != 3200 || w.JSONBytes != 4000 || w.Payloads != 8 {
+		t.Fatalf("windowed 1h via reader wrong: %#v", w)
+	}
+	if w.ByType["html"] == nil || w.ByType["html"].SavedBytes != 3200 {
+		t.Fatalf("windowed 1h html wrong: %#v", w.ByType["html"])
 	}
 }
 

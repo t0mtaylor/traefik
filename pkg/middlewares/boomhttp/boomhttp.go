@@ -108,6 +108,16 @@ func New(ctx context.Context, next http.Handler, config dynamic.BoomHTTP, name s
 		go m.savingsLoop(ctx)
 	}
 
+	// Start the (single, process-wide) rolling-window history recorder: it snapshots this node's
+	// cumulative savings on a background ticker into valkey (hot, via m.st when present) AND a
+	// durable per-node file on the shared mount, powering the /api/boom 10m/1h/1d/1w/1month windows.
+	// Off the hot path, bounded, fail-soft. historyDir="" (config) disables the durable file.
+	historyDir := config.HistoryDir
+	if historyDir == "" {
+		historyDir = dynamic.BoomHTTPDefaultHistoryDir
+	}
+	startHistory(ctx, m.st, prefix, m.node, tierSeg, historyDir)
+
 	return m, nil
 }
 

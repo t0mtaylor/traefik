@@ -3,7 +3,7 @@ import { ReactNode, useMemo } from 'react'
 
 import { MiddlewareUsagePanel } from 'components/MiddlewareUsage'
 import ServedByLine from 'components/ServedByLine'
-import useBoom, { BoomIface, BoomNode, BoomResponse, BoomTypeStat } from 'hooks/use-boom'
+import useBoom, { BoomIface, BoomNode, BoomResponse, BoomTypeStat, BoomWindow } from 'hooks/use-boom'
 import PageTitle from 'layout/PageTitle'
 
 const fmt = (n?: number): string => (typeof n === 'number' ? n.toLocaleString() : '—')
@@ -205,6 +205,48 @@ const TypeBox = ({ kind, ts }: { kind: string; ts: BoomTypeStat }) => (
   </Card>
 )
 
+// Friendly labels for the rolling windows.
+const WINDOW_LABEL: Record<string, string> = {
+  '10m': 'Last 10 min',
+  '1h': 'Last 1 hour',
+  '1d': 'Last 1 day',
+  '1w': 'Last 1 week',
+  '1month': 'Last 1 month',
+}
+
+// One rolling-window card: headline saved (or "—" when uncovered) + per-content-type badges.
+const WindowCard = ({ w }: { w: BoomWindow }) => (
+  <Card css={{ p: '$3', minWidth: 0 }} data-testid={`boom-window-${w.label}`}>
+    <Flex direction="column" gap={1} css={{ minWidth: 0 }}>
+      <Flex align="center" css={{ gap: '$2', flexWrap: 'wrap' }}>
+        <Text css={{ color: '$grayBlue9', fontSize: '$1', textTransform: 'uppercase', letterSpacing: 0.2 }}>
+          {WINDOW_LABEL[w.label] || w.label}
+        </Text>
+        {w.covered && w.partial && (
+          <Badge variant="orange" data-testid={`boom-window-${w.label}-partial`}>
+            partial
+          </Badge>
+        )}
+      </Flex>
+      {w.covered ? (
+        <>
+          <Text css={{ fontSize: '$6', fontWeight: '$semiBold', color: '$hiContrast', wordBreak: 'break-word' }}>
+            {bytes(w.savedBytes)}
+          </Text>
+          <Text css={{ color: '$grayBlue9', fontSize: '$1' }}>
+            {pct(w.savedPct)} smaller · {fmt(w.payloads)} payloads
+          </Text>
+          <TypeBadges byType={w.byType} testid={`boom-window-${w.label}-types`} />
+        </>
+      ) : (
+        <Text css={{ fontSize: '$6', fontWeight: '$semiBold', color: '$grayBlue9' }} data-testid={`boom-window-${w.label}-empty`}>
+          —
+        </Text>
+      )}
+    </Flex>
+  </Card>
+)
+
 const IfaceTile = ({ name, iface }: { name: string; iface: BoomIface }) => (
   <Card css={{ p: '$3', minWidth: 0 }} data-testid={`boom-iface-${name}`}>
     <Flex direction="column" gap={2} css={{ minWidth: 0 }}>
@@ -307,6 +349,27 @@ export const BoomView = ({ data }: { data: BoomResponse }) => {
           </Flex>
         )}
       </Flex>
+
+      {data.windows && data.windows.length > 0 && (
+        <Flex direction="column" gap={2}>
+          <Flex align="center" css={{ gap: '$3', flexWrap: 'wrap' }}>
+            <H2 css={{ fontSize: '$5', color: '$headingDefault' }}>Rolling windows</H2>
+            <Badge>saved in the last N</Badge>
+          </Flex>
+          <Text css={{ color: '$grayBlue9', fontSize: '$2', lineHeight: 1.5 }}>
+            Savings over a trailing window (cumulative now − cumulative at the start of the window), persisted across
+            task restarts via valkey + a shared-filesystem snapshot. These are DISTINCT from the cumulative-since-restart
+            Live totals above. Each keeps the headline identity (node wire + interface http) and the per-content-type
+            split. &quot;—&quot; = not enough history for that window yet; &quot;partial&quot; = less than a full window of
+            history (under-reports).
+          </Text>
+          <Grid css={{ gridTemplateColumns: autoGrid(170), gap: '$3' }} data-testid="boom-windows">
+            {data.windows.map((w) => (
+              <WindowCard key={w.label} w={w} />
+            ))}
+          </Grid>
+        </Flex>
+      )}
 
       <Flex direction="column" gap={2}>
         <H2 css={{ fontSize: '$5', color: '$headingDefault' }}>Per node (live)</H2>

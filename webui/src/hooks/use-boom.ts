@@ -39,6 +39,24 @@ export type BoomIface = {
   byType?: Record<string, BoomTypeStat>
 }
 
+// One rolling window (10m/1h/1d/1w/1month): savings over the last N = cumulative now - cumulative
+// at (now - N), broken down like the cumulative view. covered=false => no data spans the window
+// yet (render "—"); partial=true => a node has less than a full window of history (under-reports).
+export type BoomWindow = {
+  label: string
+  windowSeconds: number
+  jsonBytes: number
+  boomBytes: number
+  savedBytes: number
+  savedPct: number
+  payloads: number
+  byType?: Record<string, BoomTypeStat>
+  interfaces?: Record<string, BoomIface>
+  nodes?: Record<string, BoomNode>
+  covered: boolean
+  partial?: boolean
+}
+
 // The highest saved-% interface, for the headline "largest saving" callout.
 export type BoomTopIface = {
   name: string
@@ -66,6 +84,8 @@ export type BoomResponse = {
   byType?: Record<string, BoomTypeStat>
   // The single highest saved-% interface (strongest result), for the headline callout.
   topInterface?: BoomTopIface
+  // Rolling-window savings (10m/1h/1d/1w/1month), distinct from the cumulative-since-restart totals.
+  windows?: BoomWindow[]
   // The container/node/version that answered this request.
   servedBy?: API.ServedBy
   // usage maps each middleware name -> the routers that apply it (where it is used).

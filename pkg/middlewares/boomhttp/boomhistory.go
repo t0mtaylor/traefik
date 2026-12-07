@@ -1,0 +1,274 @@
+package boomhttp
+
+// Rolling-window savings history (persisted time series).
+//
+// The /api/boom dashboard shows not only cumulative-since-restart savings but ROLLING WINDOWS
+// (10m / 1h / 1d / 1w / 1month), where a window value = cumulative now - cumulative at (now -
+// window). To power that, each node periodically SAMPLES its own cumulative counters (wire plane +
+// per-interface map incl. per-content-type) into a bounded, tiered time series and persists it two
+// ways, exactly like the per-node savings keys:
+//
+//  1. valkey  boom:hist:<tier>:<node>  — the HOT recent copy, short TTL.
+//  2. a durable JSON snapshot on the SHARED filesystem, boom-savings-history.<node>.json — so the
+//     long (day/week/month) history survives a valkey flush/restart and is shared across all three
+//     traefik instances.
+//
+// MULTI-WRITER SAFETY: every instance writes ONLY its own per-node file, atomically (temp + rename
+// on the same mount). The dashboard MERGES all nodes' files + valkey keys on read (the same
+// swarm-wide aggregation used for the cumulative view). There is never a read-modify-write race on
+// a single shared file.
+//
+// CONTINUITY ACROSS RESTART: process counters reset to zero on restart, so a naive current-minus-
+// past over a restart boundary would go negative and the long windows would collapse. On startup
+// the recorder LOADS its own last snapshot and uses the latest recorded cumulative as a CARRY
+// baseline; every sample records carry + live counters. The persisted series is therefore monotone
+// non-decreasing across restarts, so current-minus-past is always a valid (>=0) window delta.
+//
+// EVERYTHING here runs on a background ticker — never the request hot path. All valkey and file
+// I/O is bounded (tiny timeouts, capped buckets) and fail-soft: if valkey is down or the file is
+// unwritable the hot path and the cumulative view are unaffected; the windows just stop advancing.
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/rs/zerolog/log"
+	"github.com/traefik/traefik/v3/pkg/boomcodec"
+	"github.com/traefik/traefik/v3/pkg/config/dynamic"
+	"github.com/traefik/traefik/v3/pkg/instanceinfo"
+)
+
+const (
+	// historySampleInterval is how often the cumulative counters are snapshotted into the series.
+	historySampleInterval = 30 * time.Second
+	// historyValkeyTTL covers well over the longest valkey-served window plus restart headroom; the
+	// long windows fall back to the durable file, so this TTL only bounds the hot copy.
+	historyValkeyTTL = 2 * time.Hour
+	// Tier caps (bounded storage). A bucket holds the cumulative snapshot as of the end of that
+	// minute / hour / day; the newest bucket <= (now - window) powers each window:
+	//   minute buckets -> 10m, 1h ;  hour buckets -> 1d ;  day buckets -> 1w, 1month.
+	historyMinBuckets  = 70 // ~70 min
+	historyHourBuckets = 50 // ~2 days
+	historyDayBuckets  = 65 // ~2 months
+)
+
+// histCounts is one plane's cumulative {original, boom, payloads}. Short JSON keys keep the
+// persisted series small.
+type histCounts struct {
+	J uint64 `json:"j"`
+	B uint64 `json:"b"`
+	P uint64 `json:"p"`
+}
+
+// histIface is one interface's cumulative counts plus its per-content-type split.
+type histIface struct {
+	J uint64                `json:"j"`
+	B uint64                `json:"b"`
+	P uint64                `json:"p"`
+	T map[string]histCounts `json:"t,omitempty"`
+}
+
+// histPoint is one time-bucketed cumulative snapshot: the wire plane and the per-interface map.
+type histPoint struct {
+	T int64                `json:"t"` // bucket time (unix seconds)
+	W histCounts           `json:"w"`
+	I map[string]histIface `json:"i,omitempty"`
+}
+
+// histFile is the persisted per-node series (also the valkey value), three downsampled tiers.
+type histFile struct {
+	Node    string      `json:"node"`
+	Tier    string      `json:"tier"`
+	Updated int64       `json:"updated"`
+	Min     []histPoint `json:"min"`
+	Hour    []histPoint `json:"hour"`
+	Day     []histPoint `json:"day"`
+}
+
+// historyRecorder owns the in-memory tiers and the carry baseline, and writes to valkey + file.
+type historyRecorder struct {
+	node   string
+	tier   string
+	dir    string
+	file   string
+	valkey string
+	st     store
+	carry  histPoint // cumulative baseline carried over from the last persisted snapshot
+	min    []histPoint
+	hour   []histPoint
+	day    []histPoint
+}
+
+// histOnce ensures exactly ONE recorder per process even when several boomHttp middleware
+// instances are built (one per router that uses the middleware), so the shared per-node file and
+// valkey key are written by a single goroutine, not fought over.
+var histOnce sync.Once
+
+// startHistory starts the (single) background recorder. historyDir may be empty to disable the
+// durable file (valkey-only). st may be nil to disable the valkey hot copy (file-only). Safe to
+// call from every New(); only the first call starts the goroutine.
+func startHistory(ctx context.Context, st store, savingsPrefix, node, tier, historyDir string) {
+	histOnce.Do(func() {
+		r := &historyRecorder{
+			node:   node,
+			tier:   tier,
+			dir:    historyDir,
+			valkey: dynamic.BoomHistTierPrefix(savingsPrefix, tier) + node,
+			st:     st,
+		}
+		if historyDir != "" {
+			r.file = filepath.Join(historyDir, dynamic.BoomHistoryFilePrefix+node+".json")
+		}
+		r.load()
+		go r.loop(ctx)
+	})
+}
+
+// load seeds the carry baseline and tiers from this node's own durable snapshot (if present), so
+// the series continues monotonically across a restart.
+func (r *historyRecorder) load() {
+	if r.file == "" {
+		return
+	}
+	b, err := os.ReadFile(r.file)
+	if err != nil {
+		return // first run / unreadable -> empty series, carry stays zero (fail-soft)
+	}
+	var hf histFile
+	if json.Unmarshal(b, &hf) != nil {
+		return
+	}
+	r.min, r.hour, r.day = hf.Min, hf.Hour, hf.Day
+	r.carry = latestPoint(r.min, r.hour, r.day)
+}
+
+// latestPoint returns the newest (max-T) snapshot across the tiers — the running cumulative total,
+// used as the carry baseline. Its T is irrelevant to the caller (only W and I are used).
+func latestPoint(tiers ...[]histPoint) histPoint {
+	var best histPoint
+	for _, t := range tiers {
+		if len(t) > 0 {
+			p := t[len(t)-1]
+			if p.T >= best.T {
+				best = p
+			}
+		}
+	}
+	return best
+}
+
+func (r *historyRecorder) loop(ctx context.Context) {
+	ticker := time.NewTicker(historySampleInterval)
+	defer ticker.Stop()
+	r.sample(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			r.sample(ctx)
+		}
+	}
+}
+
+// sample snapshots carry + the current live counters into the tiers and persists them.
+func (r *historyRecorder) sample(ctx context.Context) {
+	wj, wb, wp := boomcodec.Savings()
+	cur := histPoint{
+		T: time.Now().Unix(),
+		W: histCounts{J: r.carry.W.J + wj, B: r.carry.W.B + wb, P: r.carry.W.P + wp},
+		I: map[string]histIface{},
+	}
+	for host, s := range boomcodec.InterfaceSavings() {
+		base := r.carry.I[host]
+		hi := histIface{J: base.J + s.JSONBytes, B: base.B + s.BoomBytes, P: base.P + s.Payloads}
+		if len(s.ByType) > 0 || len(base.T) > 0 {
+			hi.T = map[string]histCounts{}
+			for k, bc := range base.T {
+				hi.T[k] = bc
+			}
+			for k, ts := range s.ByType {
+				bc := hi.T[k]
+				hi.T[k] = histCounts{J: bc.J + ts.JSONBytes, B: bc.B + ts.BoomBytes, P: bc.P + ts.Payloads}
+			}
+		}
+		cur.I[host] = hi
+	}
+
+	r.min = upsertBucket(r.min, cur, 60, historyMinBuckets)
+	r.hour = upsertBucket(r.hour, cur, 3600, historyHourBuckets)
+	r.day = upsertBucket(r.day, cur, 86400, historyDayBuckets)
+
+	id := instanceinfo.Get()
+	hf := histFile{Node: r.node, Tier: id.Tier, Updated: cur.T, Min: r.min, Hour: r.hour, Day: r.day}
+	if hf.Tier == "" {
+		hf.Tier = r.tier
+	}
+	b, err := json.Marshal(hf)
+	if err != nil {
+		return
+	}
+	r.writeValkey(ctx, string(b))
+	r.writeFile(b)
+}
+
+// upsertBucket places cur into the tier at the bucket of width `width` seconds: if the newest entry
+// is in the same bucket it is replaced (latest cumulative wins), else cur is appended with its time
+// snapped to the bucket start. The tier is trimmed to the newest `cap` buckets.
+func upsertBucket(tier []histPoint, cur histPoint, width int64, capN int) []histPoint {
+	bt := (cur.T / width) * width
+	p := cur
+	p.T = bt
+	if n := len(tier); n > 0 && tier[n-1].T == bt {
+		tier[n-1] = p
+	} else {
+		tier = append(tier, p)
+	}
+	if len(tier) > capN {
+		tier = tier[len(tier)-capN:]
+	}
+	return tier
+}
+
+func (r *historyRecorder) writeValkey(ctx context.Context, val string) {
+	if r.st == nil {
+		return
+	}
+	cctx, cancel := context.WithTimeout(ctx, valkeyWriteTimeout)
+	defer cancel()
+	if err := r.st.SetSavings(cctx, r.valkey, val, historyValkeyTTL); err != nil {
+		log.Ctx(ctx).Debug().Err(err).Str("key", r.valkey).Msg("boomhttp: history valkey publish failed (fail-soft)")
+	}
+}
+
+// writeFile writes the snapshot atomically: a temp file in the same directory, then rename. Only
+// this node ever writes this path, so there is no cross-writer race; the rename makes a reader
+// always see a whole file.
+func (r *historyRecorder) writeFile(b []byte) {
+	if r.file == "" {
+		return
+	}
+	tmp, err := os.CreateTemp(r.dir, dynamic.BoomHistoryFilePrefix+r.node+".*.tmp")
+	if err != nil {
+		log.Debug().Err(err).Str("dir", r.dir).Msg("boomhttp: history temp create failed (fail-soft)")
+		return
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(b); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := os.Rename(tmpName, r.file); err != nil {
+		_ = os.Remove(tmpName)
+		log.Debug().Err(err).Str("file", r.file).Msg("boomhttp: history rename failed (fail-soft)")
+	}
+}
