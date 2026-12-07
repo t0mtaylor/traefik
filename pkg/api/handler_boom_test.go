@@ -333,6 +333,18 @@ func TestComputeBoomWindows(t *testing.T) {
 	}
 }
 
+// TestComputeBoomWindowsInsufficientHistory: a single sample has no baseline, so every window must
+// be UNCOVERED (the UI renders "—", never a misleading "0 B").
+func TestComputeBoomWindowsInsufficientHistory(t *testing.T) {
+	const now = int64(10000)
+	series := map[string][]boomHistPoint{"mx01": {histPt(now, 0, 0, 0, 5000, 1000, 10)}}
+	for _, w := range computeBoomWindows(now, series, boomWindowSpecs) {
+		if w.Covered || w.SavedBytes != 0 || len(w.ByType) != 0 {
+			t.Fatalf("%s must be uncovered+empty with a single sample (-> UI shows —): %#v", w.Label, w)
+		}
+	}
+}
+
 // TestMergeBoomHistSeries dedupes identical buckets (valkey + file carry the same bucket).
 func TestMergeBoomHistSeries(t *testing.T) {
 	a := []boomHistPoint{histPt(100, 0, 0, 0, 10, 2, 1), histPt(200, 0, 0, 0, 20, 4, 2)}

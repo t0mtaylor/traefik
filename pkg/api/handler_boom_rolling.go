@@ -104,12 +104,14 @@ func computeBoomWindows(now int64, series map[string][]boomHistPoint, specs []bo
 		anyData, anyPartial := false, false
 
 		for node, pts := range series {
-			if len(pts) == 0 {
+			// Need a baseline DISTINCT from the latest sample, or there is no window to compute (a
+			// single fresh sample must NOT render as a real "0 B" — see the covered flag below).
+			if len(pts) < 2 {
 				continue
 			}
 			latest := pts[len(pts)-1]
 			// Newest point at/older than the cutoff = the "then" cumulative. If none, the node has
-			// less than a full window of history: use its oldest point (partial contribution).
+			// less than a full window of history: fall back to its oldest point (partial).
 			var past boomHistPoint
 			covered := false
 			for i := len(pts) - 1; i >= 0; i-- {
@@ -121,6 +123,12 @@ func computeBoomWindows(now int64, series map[string][]boomHistPoint, specs []bo
 			}
 			if !covered {
 				past = pts[0]
+			}
+			// If the chosen baseline is not strictly older than the latest sample, there is no usable
+			// span for this node (e.g. the only sample at/before the cutoff IS the latest) — skip it,
+			// so the window stays uncovered ("—") instead of reporting a meaningless 0.
+			if past.T >= latest.T {
+				continue
 			}
 			anyData = true
 			if !covered {
