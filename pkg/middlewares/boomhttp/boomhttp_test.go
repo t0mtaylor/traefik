@@ -18,15 +18,15 @@ import (
 // TestHistoryUpsertBucket checks bucket replace (same bucket), append (new bucket) and cap trim.
 func TestHistoryUpsertBucket(t *testing.T) {
 	var tier []histPoint
-	tier = upsertBucket(tier, histPoint{T: 1000, W: histCounts{J: 1}}, 60, 2) // bucket 960
-	tier = upsertBucket(tier, histPoint{T: 1010, W: histCounts{J: 2}}, 60, 2) // same bucket 960 -> replace
-	if len(tier) != 1 || tier[0].T != 960 || tier[0].W.J != 2 {
-		t.Fatalf("same-bucket replace failed: %#v", tier)
+	tier = upsertBucket(tier, histPoint{T: 1000, W: histCounts{J: 1}}, 60, 2) // minute 16
+	tier = upsertBucket(tier, histPoint{T: 1010, W: histCounts{J: 2}}, 60, 2) // minute 16 -> replace, keeps real T
+	if len(tier) != 1 || tier[0].T != 1010 || tier[0].W.J != 2 {
+		t.Fatalf("same-bucket replace failed (real T kept): %#v", tier)
 	}
-	tier = upsertBucket(tier, histPoint{T: 1070, W: histCounts{J: 3}}, 60, 2) // bucket 1020 -> append
-	tier = upsertBucket(tier, histPoint{T: 1130, W: histCounts{J: 4}}, 60, 2) // bucket 1080 -> append + trim
-	if len(tier) != 2 || tier[0].T != 1020 || tier[1].T != 1080 {
-		t.Fatalf("append+trim failed: %#v", tier)
+	tier = upsertBucket(tier, histPoint{T: 1070, W: histCounts{J: 3}}, 60, 2) // minute 17 -> append
+	tier = upsertBucket(tier, histPoint{T: 1130, W: histCounts{J: 4}}, 60, 2) // minute 18 -> append + trim to 2
+	if len(tier) != 2 || tier[0].T != 1070 || tier[1].T != 1130 {
+		t.Fatalf("append+trim failed (real T kept): %#v", tier)
 	}
 }
 

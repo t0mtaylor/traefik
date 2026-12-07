@@ -108,11 +108,23 @@ type historyRecorder struct {
 // valkey key are written by a single goroutine, not fought over.
 var histOnce sync.Once
 
-// startHistory starts the (single) background recorder. historyDir may be empty to disable the
-// durable file (valkey-only). st may be nil to disable the valkey hot copy (file-only). Safe to
-// call from every New(); only the first call starts the goroutine.
-func startHistory(ctx context.Context, st store, savingsPrefix, node, tier, historyDir string) {
+// startHistory starts the (single) background recorder. It is deliberately decoupled from any
+// middleware instance's lifecycle:
+//   - It builds its OWN valkey store from the connection params (not the instance's store, which
+//     the instance's savingsLoop closes on config reload).
+//   - It runs on context.Background(), NOT the New() ctx. Traefik calls New() several times (config
+//     validation + the live router chain), sometimes with a short-lived ctx; binding the single
+//     recorder to whichever New() won the sync.Once could tie it to a ctx that is cancelled right
+//     after the first sample (the symptom: the series freezes at one stale point and every window
+//     reads 0). Background keeps the one recorder alive for the whole process.
+//
+// historyDir may be empty to disable the durable file (valkey-only). Safe to call from every New().
+func startHistory(valkeyAddr string, sentinels []string, master, password string, db int, savingsPrefix, node, tier, historyDir string) {
 	histOnce.Do(func() {
+		var st store
+		if valkeyAddr != "" || len(sentinels) > 0 {
+			st = newValkeyStore(valkeyAddr, sentinels, master, password, db)
+		}
 		r := &historyRecorder{
 			node:   node,
 			tier:   tier,
@@ -124,7 +136,7 @@ func startHistory(ctx context.Context, st store, savingsPrefix, node, tier, hist
 			r.file = filepath.Join(historyDir, dynamic.BoomHistoryFilePrefix+node+".json")
 		}
 		r.load()
-		go r.loop(ctx)
+		go r.loop(context.Background())
 	})
 }
 
@@ -217,16 +229,17 @@ func (r *historyRecorder) sample(ctx context.Context) {
 }
 
 // upsertBucket places cur into the tier at the bucket of width `width` seconds: if the newest entry
-// is in the same bucket it is replaced (latest cumulative wins), else cur is appended with its time
-// snapped to the bucket start. The tier is trimmed to the newest `cap` buckets.
+// is in the SAME bucket (same width-window) it is replaced (latest cumulative wins), else cur is
+// appended. The point keeps its REAL sample time as T (NOT snapped to the bucket start) so that
+// each stored point means "cumulative as of ~this real time": the current hour/day bucket then
+// carries T≈now, so it can never be mis-selected as the "then" sample for a short window (which
+// would zero the delta). Past buckets end up timestamped ≈ the last sample of their period, which
+// is the right reference for differencing. The tier is trimmed to the newest `cap` buckets.
 func upsertBucket(tier []histPoint, cur histPoint, width int64, capN int) []histPoint {
-	bt := (cur.T / width) * width
-	p := cur
-	p.T = bt
-	if n := len(tier); n > 0 && tier[n-1].T == bt {
-		tier[n-1] = p
+	if n := len(tier); n > 0 && tier[n-1].T/width == cur.T/width {
+		tier[n-1] = cur
 	} else {
-		tier = append(tier, p)
+		tier = append(tier, cur)
 	}
 	if len(tier) > capN {
 		tier = tier[len(tier)-capN:]

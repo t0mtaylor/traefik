@@ -116,7 +116,7 @@ func New(ctx context.Context, next http.Handler, config dynamic.BoomHTTP, name s
 	if historyDir == "" {
 		historyDir = dynamic.BoomHTTPDefaultHistoryDir
 	}
-	startHistory(ctx, m.st, prefix, m.node, tierSeg, historyDir)
+	startHistory(config.ValkeyAddr, config.ValkeySentinels, config.ValkeyMaster, config.ValkeyPassword, config.ValkeyDB, prefix, m.node, tierSeg, historyDir)
 
 	return m, nil
 }
