@@ -80,6 +80,9 @@ describe('<Boom />', () => {
       byType: {
         html: { jsonBytes: 658389, boomBytes: 125744, savedBytes: 532645, savedPct: 80.9, payloads: 4 },
         css: { jsonBytes: 26593, boomBytes: 3719, savedBytes: 22874, savedPct: 86.0, payloads: 1 },
+        xml: { jsonBytes: 50000, boomBytes: 8000, savedBytes: 42000, savedPct: 84.0, payloads: 1 },
+        rss: { jsonBytes: 40000, boomBytes: 7000, savedBytes: 33000, savedPct: 82.5, payloads: 1 },
+        txt: { jsonBytes: 10000, boomBytes: 2000, savedBytes: 8000, savedPct: 80.0, payloads: 1 },
       },
       topInterface: { name: 'ggs-int.example', savedBytes: 282874, savedPct: 86.6, jsonBytes: 326593, boomBytes: 43719, payloads: 3 },
       windows: [
@@ -115,6 +118,10 @@ describe('<Boom />', () => {
     expect(getByTestId('boom-http-totals-html')).toHaveTextContent('HTML')
     expect(getByTestId('boom-http-totals-html')).toHaveTextContent('4p') // 4 html payloads across ifaces
     expect(getByTestId('boom-http-totals-css')).toHaveTextContent('CSS')
+    // xml/rss/txt content-type badges (feeds + plain text), distinct from the generic 'other'.
+    expect(getByTestId('boom-http-totals-xml')).toHaveTextContent('XML')
+    expect(getByTestId('boom-http-totals-rss')).toHaveTextContent('RSS')
+    expect(getByTestId('boom-http-totals-txt')).toHaveTextContent('TXT')
 
     // Per-node (wire) rows carry an honest typeless badge, NOT a faked per-type split.
     expect(getByTestId('boom-node-wire-mx01')).toHaveTextContent('wire (typeless)')

@@ -157,9 +157,9 @@ const NodeTile = ({ name, node }: { name: string; node: BoomNode }) => {
   )
 }
 
-// Canonical content-type display order + labels (json|html|css|js|other).
-const KIND_ORDER = ['json', 'html', 'css', 'js', 'other']
-const KIND_LABEL: Record<string, string> = { json: 'JSON', html: 'HTML', css: 'CSS', js: 'JS', other: 'Other' }
+// Canonical content-type display order + labels (json|html|css|js|xml|rss|txt|other).
+const KIND_ORDER = ['json', 'html', 'css', 'js', 'xml', 'rss', 'txt', 'other']
+const KIND_LABEL: Record<string, string> = { json: 'JSON', html: 'HTML', css: 'CSS', js: 'JS', xml: 'XML', rss: 'RSS', txt: 'TXT', other: 'Other' }
 
 const orderedTypes = (byType?: Record<string, BoomTypeStat>): [string, BoomTypeStat][] => {
   if (!byType) return []

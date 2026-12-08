@@ -118,16 +118,23 @@ func TestAddHTTPSavings(t *testing.T) {
 	}
 }
 
-// TestContentTypeClassification pins the json|html|css|js|other buckets.
+// TestContentTypeClassification pins the json|html|css|js|xml|rss|txt|other buckets.
 func TestContentTypeClassification(t *testing.T) {
 	cases := map[string]int{
 		"application/json":                kindJSON,
 		"application/json; charset=utf-8": kindJSON,
 		"text/html; charset=utf-8":        kindHTML,
+		"application/xhtml+xml":           kindHTML,
 		"text/css":                        kindCSS,
 		"text/javascript":                 kindJS,
 		"application/javascript":          kindJS,
 		"application/ecmascript":          kindJS,
+		"application/rss+xml":             kindRSS,
+		"application/atom+xml":            kindRSS,
+		"application/xml":                 kindXML,
+		"text/xml; charset=utf-8":         kindXML,
+		"image/svg+xml":                   kindXML,
+		"text/plain; charset=utf-8":       kindText,
 		"image/png":                       kindOther,
 		"":                                kindOther,
 	}

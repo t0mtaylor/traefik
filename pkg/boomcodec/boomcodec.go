@@ -123,16 +123,21 @@ const (
 	kindHTML
 	kindCSS
 	kindJS
+	kindXML
+	kindRSS
+	kindText
 	kindOther
 	numKinds
 )
 
-// ContentKinds is the canonical ordered list of content-type bucket names (json|html|css|js|other).
-var ContentKinds = [numKinds]string{"json", "html", "css", "js", "other"}
+// ContentKinds is the canonical ordered list of content-type bucket names
+// (json|html|css|js|xml|rss|txt|other).
+var ContentKinds = [numKinds]string{"json", "html", "css", "js", "xml", "rss", "txt", "other"}
 
 // ClassifyContentType maps a response Content-Type to one of the fixed kind buckets. Substring
-// match, case-insensitive; the order matters (javascript before the generic cases). An empty or
-// unrecognised type is "other".
+// match, case-insensitive; the order matters: javascript before the generic cases; xhtml+xml
+// stays html; a feed's rss+xml/atom+xml is counted as rss before the generic xml bucket; and
+// text/plain is txt. An empty or unrecognised type is "other".
 func ClassifyContentType(ct string) int {
 	ct = strings.ToLower(ct)
 	switch {
@@ -144,6 +149,12 @@ func ClassifyContentType(ct string) int {
 		return kindCSS
 	case strings.Contains(ct, "html"):
 		return kindHTML
+	case strings.Contains(ct, "rss"), strings.Contains(ct, "atom+xml"):
+		return kindRSS
+	case strings.Contains(ct, "xml"):
+		return kindXML
+	case strings.Contains(ct, "plain"):
+		return kindText
 	default:
 		return kindOther
 	}
