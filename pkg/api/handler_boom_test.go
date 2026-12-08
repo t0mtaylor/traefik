@@ -462,3 +462,62 @@ func TestBoomDegradedSnapshotFailback(t *testing.T) {
 		t.Fatalf("degraded headline savedBytes=%d, want >0 (snapshot failback, never hard 0)", out.SavedBytes)
 	}
 }
+
+// TestComputeBoomWindowsCounterReset proves the reader-side reset healing: when the persisted series
+// is NON-MONOTONE (an older bucket holds a HIGHER cumulative than newer post-restart buckets — the
+// live-seen 2026-12-08 bug), mergeBoomHistSeries normalizes it so every window recovers to a correct
+// POSITIVE delta instead of saturating to 0. Without the fix, subU(latest<past) => every long window
+// reads a misleading 0 until the counter climbs back above the stale peak (up to ~2 months).
+func TestComputeBoomWindowsCounterReset(t *testing.T) {
+	const now = int64(100000)
+	// p1: prior process peak (high). p2: after a redeploy reset (counters dropped), 10m ago. p3: now.
+	raw := []boomHistPoint{
+		histPt(now-5000, 100, 20, 2, 8000, 2000, 24), // pre-reset high-water
+		histPt(now-600, 10, 2, 1, 1000, 200, 5),      // post-reset, 10m ago
+		histPt(now, 30, 6, 3, 3000, 600, 10),         // now
+	}
+	// Sanity: the raw series really does dip (older cumulative > newer) — otherwise the test is moot.
+	if raw[0].I["ggs.example"].J <= raw[2].I["ggs.example"].J {
+		t.Fatal("test fixture must be non-monotone (older > newer) to exercise the reset path")
+	}
+
+	// Full pipeline: merge (which normalizes) then difference.
+	merged := map[string][]boomHistPoint{"mx01": mergeBoomHistSeries(raw)}
+	ws := computeBoomWindows(now, merged, boomWindowSpecs)
+
+	w10 := windowByLabel(ws, "10m")
+	// 10m past = p2: wire delta 30-10=20, ggs delta 3000-1000=2000 (virtual 11000-9000).
+	if !w10.Covered || w10.Partial {
+		t.Fatalf("10m should be covered & not partial: %#v", w10)
+	}
+	if w10.JSONBytes != 2020 || w10.Payloads != 7 || w10.SavedBytes != 1616 {
+		t.Fatalf("10m wrong: json=%d pay=%d saved=%d (want 2020/7/1616)", w10.JSONBytes, w10.Payloads, w10.SavedBytes)
+	}
+	if w10.Interfaces["ggs.example"] == nil || w10.Interfaces["ggs.example"].JSONBytes != 2000 {
+		t.Fatalf("10m iface recovered wrong (want 2000, not 0): %#v", w10.Interfaces["ggs.example"])
+	}
+
+	w1h := windowByLabel(ws, "1h")
+	// 1h past = p1 (the pre-reset peak): the OLD code did subU(3000,8000)=0; normalized it is
+	// 11000-8000=3000 for ggs + 130-100=30 wire => positive, the post-reset traffic.
+	if !w1h.Covered {
+		t.Fatalf("1h should be covered: %#v", w1h)
+	}
+	if w1h.SavedBytes <= 0 {
+		t.Fatalf("1h saved=%d — reset healing failed, window saturated to 0", w1h.SavedBytes)
+	}
+	if w1h.JSONBytes != 3030 || w1h.Payloads != 13 || w1h.SavedBytes != 2424 {
+		t.Fatalf("1h wrong: json=%d pay=%d saved=%d (want 3030/13/2424)", w1h.JSONBytes, w1h.Payloads, w1h.SavedBytes)
+	}
+	if w1h.ByType["html"] == nil || w1h.ByType["html"].JSONBytes != 3000 {
+		t.Fatalf("1h html bucket recovered wrong (want 3000): %#v", w1h.ByType["html"])
+	}
+
+	// 1d/1w/1month reach only to p1 (partial) but must still be positive, never the saturated 0.
+	for _, lbl := range []string{"1d", "1w", "1month"} {
+		w := windowByLabel(ws, lbl)
+		if !w.Covered || !w.Partial || w.SavedBytes != 2424 {
+			t.Fatalf("%s should be covered+partial+positive (2424), got covered=%v partial=%v saved=%d", lbl, w.Covered, w.Partial, w.SavedBytes)
+		}
+	}
+}

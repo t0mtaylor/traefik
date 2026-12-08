@@ -60,6 +60,65 @@ func TestHistoryFilePersistAndCarry(t *testing.T) {
 	}
 }
 
+// TestHistoryCarryIsHighWaterNotNewest proves load() seeds carry from the per-field HIGH-WATER across
+// buckets, NOT the newest-by-time point. If the newest bucket under-counts (e.g. written during a
+// degraded window), a newest-by-time carry would make post-restart samples dip below the older high,
+// yielding a non-monotone series and windows stuck at 0. High-water carry prevents that.
+func TestHistoryCarryIsHighWaterNotNewest(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, dynamic.BoomHistoryFilePrefix+"mx01.json")
+	hf := histFile{Node: "mx01", Tier: "int", Updated: 2000, Min: []histPoint{
+		// OLDER, HIGH cumulative (prior process peak).
+		{T: 1000, W: histCounts{J: 500, B: 100, P: 5},
+			I: map[string]histIface{"ggs.example": {J: 5000, B: 1000, P: 50, T: map[string]histCounts{"html": {J: 5000, B: 1000, P: 50}}}}},
+		// NEWER, LOW cumulative (post-reset / degraded) — newest by T.
+		{T: 2000, W: histCounts{J: 50, B: 10, P: 1},
+			I: map[string]histIface{"ggs.example": {J: 500, B: 100, P: 5, T: map[string]histCounts{"html": {J: 500, B: 100, P: 5}}}}},
+	}}
+	b, err := json.Marshal(hf)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if err := os.WriteFile(file, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := &historyRecorder{node: "mx01", tier: "int", dir: dir, file: file}
+	r.load()
+	// Must be the HIGH-WATER (500/5000/5000), NOT the newest-by-time low point (50/500/500).
+	if r.carry.W.J != 500 || r.carry.W.B != 100 || r.carry.W.P != 5 {
+		t.Fatalf("carry wire not high-water: %#v (want J=500)", r.carry.W)
+	}
+	if r.carry.I["ggs.example"].J != 5000 || r.carry.I["ggs.example"].T["html"].J != 5000 {
+		t.Fatalf("carry iface/byType not high-water: %#v (want J=5000)", r.carry.I["ggs.example"])
+	}
+}
+
+// TestFoldLiveResets proves an IN-PROCESS live-counter reset is folded into carry so carry+live never
+// regresses (the process-restart case is covered by high-water carry; this is the mid-process guard).
+func TestFoldLiveResets(t *testing.T) {
+	r := &historyRecorder{}
+	live1 := map[string]boomcodec.IfaceStat{"ggs": {JSONBytes: 1000, BoomBytes: 200, Payloads: 10,
+		ByType: map[string]boomcodec.TypeStat{"html": {JSONBytes: 1000, BoomBytes: 200, Payloads: 10}}}}
+	// First sample: no prior baseline, so nothing folded; carry stays zero.
+	r.foldLiveResets(100, 20, 2, live1)
+	if r.carry.W.J != 0 || r.carry.I["ggs"].J != 0 {
+		t.Fatalf("first fold must not change carry: wire=%#v iface=%#v", r.carry.W, r.carry.I["ggs"])
+	}
+	// Second sample: live dropped (reset) -> the previous raw totals fold into carry.
+	live2 := map[string]boomcodec.IfaceStat{"ggs": {JSONBytes: 30, BoomBytes: 6, Payloads: 1,
+		ByType: map[string]boomcodec.TypeStat{"html": {JSONBytes: 30, BoomBytes: 6, Payloads: 1}}}}
+	r.foldLiveResets(5, 1, 1, live2)
+	if r.carry.W.J != 100 || r.carry.W.B != 20 || r.carry.W.P != 2 {
+		t.Fatalf("wire reset not folded into carry: %#v (want 100/20/2)", r.carry.W)
+	}
+	if r.carry.I["ggs"].J != 1000 || r.carry.I["ggs"].B != 200 || r.carry.I["ggs"].P != 10 {
+		t.Fatalf("iface reset not folded: %#v (want 1000/200/10)", r.carry.I["ggs"])
+	}
+	if r.carry.I["ggs"].T["html"].J != 1000 {
+		t.Fatalf("byType reset not folded: %#v (want 1000)", r.carry.I["ggs"].T["html"])
+	}
+}
+
 // eligibleJSONBody builds a repetitive JSON array that is well over MinLength and compresses
 // substantially under BOOM (uniform object array → columnar encode).
 func eligibleJSONBody(t *testing.T) []byte {

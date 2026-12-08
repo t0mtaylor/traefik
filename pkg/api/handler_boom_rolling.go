@@ -235,7 +235,63 @@ func mergeBoomHistSeries(parts ...[]boomHistPoint) []boomHistPoint {
 		}
 		out = append(out, p)
 	}
-	return out
+	return normalizeBoomSeriesResets(out)
+}
+
+// normalizeBoomSeriesResets makes a single node's (already sorted-ascending, deduped) series monotone
+// non-decreasing across process counter RESETS, so window differencing is correct across a redeploy.
+//
+// A traefik redeploy/restart zeroes the live boomcodec counters. The carry baseline in the recorder
+// is meant to keep the persisted series monotone, but it can fail (e.g. a carry seeded from a bucket
+// that under-counted during a degraded window): an OLDER bucket then holds a HIGHER cumulative than a
+// newer post-restart bucket. Because window deltas saturate at 0 (subU), any window whose baseline
+// lands on such a stale high-water bucket reads a misleading 0 — and keeps reading 0 until the counter
+// climbs back above that peak (up to the day-tier cap, ~2 months). This heals the history on read.
+//
+// The fix is standard counter-reset handling: walk the series ascending; for each monotone field
+// (wire J/B/P, each interface's J/B/P, each interface's per-content-type J/B/P) keep the previous raw
+// value and a cumulative offset. When the raw value drops below the previous one, that is a reset, so
+// fold the pre-reset total into the offset; the emitted value is virtual = raw + offset. The series
+// then represents one continuous monotone counter, so computeBoomWindows' current-minus-past yields
+// the true traffic over the window, resets included. subU is kept as a safety net (e.g. for the rare
+// case where the chosen baseline is a point at which an interface had not yet reappeared post-reset).
+func normalizeBoomSeriesResets(pts []boomHistPoint) []boomHistPoint {
+	if len(pts) < 2 {
+		return pts
+	}
+	type track struct{ prev, offset uint64 }
+	st := map[string]*track{}
+	norm := func(key string, raw uint64) uint64 {
+		t := st[key]
+		if t == nil {
+			t = &track{}
+			st[key] = t
+		}
+		if raw < t.prev { // counter went backwards => reset; carry the pre-reset total forward
+			t.offset += t.prev
+		}
+		t.prev = raw
+		return raw + t.offset
+	}
+	for i := range pts {
+		p := &pts[i]
+		p.W.J = norm("w|j", p.W.J)
+		p.W.B = norm("w|b", p.W.B)
+		p.W.P = norm("w|p", p.W.P)
+		for host, hi := range p.I {
+			hi.J = norm("i|"+host+"|j", hi.J)
+			hi.B = norm("i|"+host+"|b", hi.B)
+			hi.P = norm("i|"+host+"|p", hi.P)
+			for kind, tc := range hi.T {
+				tc.J = norm("t|"+host+"|"+kind+"|j", tc.J)
+				tc.B = norm("t|"+host+"|"+kind+"|b", tc.B)
+				tc.P = norm("t|"+host+"|"+kind+"|p", tc.P)
+				hi.T[kind] = tc
+			}
+			p.I[host] = hi
+		}
+	}
+	return pts
 }
 
 // addHistFileToSeries appends a parsed snapshot's three tiers to the per-node series accumulator.

@@ -20,9 +20,12 @@ package boomhttp
 //
 // CONTINUITY ACROSS RESTART: process counters reset to zero on restart, so a naive current-minus-
 // past over a restart boundary would go negative and the long windows would collapse. On startup
-// the recorder LOADS its own last snapshot and uses the latest recorded cumulative as a CARRY
-// baseline; every sample records carry + live counters. The persisted series is therefore monotone
-// non-decreasing across restarts, so current-minus-past is always a valid (>=0) window delta.
+// the recorder LOADS its own last snapshot and seeds a CARRY baseline from the per-field HIGH-WATER
+// across the loaded buckets (see highWaterPoint — not the newest-by-time point, which can under-count
+// and make the series dip); every sample records carry + live counters, and any in-process live
+// regression is folded into carry (see foldLiveResets). The persisted series is therefore monotone
+// non-decreasing across restarts, so current-minus-past is always a valid (>=0) window delta. As a
+// read-side safety net the dashboard also heals a dipped series via normalizeBoomSeriesResets.
 //
 // EVERYTHING here runs on a background ticker — never the request hot path. All valkey and file
 // I/O is bounded (tiny timeouts, capped buckets) and fail-soft: if valkey is down or the file is
@@ -101,6 +104,13 @@ type historyRecorder struct {
 	min    []histPoint
 	hour   []histPoint
 	day    []histPoint
+	// lastWire / lastIface hold the previous sample's RAW live counters (not carry+live), used to
+	// detect an in-process counter reset: the live boomcodec counters only ever grow in normal
+	// operation, so a drop means they were zeroed mid-process; the drop is folded into carry so the
+	// recorded cumulative never regresses. (A process RESTART is handled by the high-water carry
+	// seeded in load().)
+	lastWire  histCounts
+	lastIface map[string]histIface
 }
 
 // histOnce ensures exactly ONE recorder per process even when several boomHttp middleware
@@ -155,22 +165,55 @@ func (r *historyRecorder) load() {
 		return
 	}
 	r.min, r.hour, r.day = hf.Min, hf.Hour, hf.Day
-	r.carry = latestPoint(r.min, r.hour, r.day)
+	// Seed carry from the per-field HIGH-WATER across all loaded points, NOT the newest-by-time
+	// point. A restart zeroes the live counters; if the newest persisted bucket held a LOWER
+	// cumulative than an older bucket (e.g. it was written during a degraded/valkey-down window, or
+	// the tiers disagree), a newest-by-time carry would make post-restart samples dip below the older
+	// high -> a non-monotone series -> windows saturate to 0 until the counter climbs back (up to the
+	// ~2-month day-tier cap). High-water carry keeps the series monotone across the restart boundary.
+	r.carry = highWaterPoint(r.min, r.hour, r.day)
 }
 
-// latestPoint returns the newest (max-T) snapshot across the tiers — the running cumulative total,
-// used as the carry baseline. Its T is irrelevant to the caller (only W and I are used).
-func latestPoint(tiers ...[]histPoint) histPoint {
-	var best histPoint
+// highWaterPoint returns the per-field maximum cumulative across every bucket in the given tiers —
+// the high-water baseline used as carry on startup. Because window values are DELTAS, this uniform
+// offset does not affect any window result (and it is not surfaced as a cumulative total — the Live
+// totals come from the live boomcodec counters, not this series); it only guarantees the post-restart
+// series never dips below a prior process's peak, so differencing stays monotone across restarts.
+func highWaterPoint(tiers ...[]histPoint) histPoint {
+	maxU := func(a, b uint64) uint64 {
+		if b > a {
+			return b
+		}
+		return a
+	}
+	hw := histPoint{I: map[string]histIface{}}
 	for _, t := range tiers {
-		if len(t) > 0 {
-			p := t[len(t)-1]
-			if p.T >= best.T {
-				best = p
+		for _, p := range t {
+			hw.W.J = maxU(hw.W.J, p.W.J)
+			hw.W.B = maxU(hw.W.B, p.W.B)
+			hw.W.P = maxU(hw.W.P, p.W.P)
+			for host, hi := range p.I {
+				base := hw.I[host]
+				base.J = maxU(base.J, hi.J)
+				base.B = maxU(base.B, hi.B)
+				base.P = maxU(base.P, hi.P)
+				if len(hi.T) > 0 {
+					if base.T == nil {
+						base.T = map[string]histCounts{}
+					}
+					for kind, tc := range hi.T {
+						bc := base.T[kind]
+						bc.J = maxU(bc.J, tc.J)
+						bc.B = maxU(bc.B, tc.B)
+						bc.P = maxU(bc.P, tc.P)
+						base.T[kind] = bc
+					}
+				}
+				hw.I[host] = base
 			}
 		}
 	}
-	return best
+	return hw
 }
 
 func (r *historyRecorder) loop(ctx context.Context) {
@@ -190,12 +233,16 @@ func (r *historyRecorder) loop(ctx context.Context) {
 // sample snapshots carry + the current live counters into the tiers and persists them.
 func (r *historyRecorder) sample(ctx context.Context) {
 	wj, wb, wp := boomcodec.Savings()
+	live := boomcodec.InterfaceSavings()
+	// Fold any in-process counter regression into carry FIRST, so carry+live below is monotone.
+	r.foldLiveResets(wj, wb, wp, live)
+
 	cur := histPoint{
 		T: time.Now().Unix(),
 		W: histCounts{J: r.carry.W.J + wj, B: r.carry.W.B + wb, P: r.carry.W.P + wp},
 		I: map[string]histIface{},
 	}
-	for host, s := range boomcodec.InterfaceSavings() {
+	for host, s := range live {
 		base := r.carry.I[host]
 		hi := histIface{J: base.J + s.JSONBytes, B: base.B + s.BoomBytes, P: base.P + s.Payloads}
 		if len(s.ByType) > 0 || len(base.T) > 0 {
@@ -226,6 +273,68 @@ func (r *historyRecorder) sample(ctx context.Context) {
 	}
 	r.writeValkey(ctx, string(b))
 	r.writeFile(b)
+}
+
+// foldLiveResets detects an IN-PROCESS reset of the live boomcodec counters (they only grow in
+// normal operation, so a value that jumped DOWN since the last sample means they were zeroed) and
+// adds the pre-reset live total into carry, so the recorded carry+live never regresses. It then
+// records the current live totals as the new per-field baseline. A process RESTART is handled
+// separately by the high-water carry seed in load(); this covers the rarer mid-process case.
+func (r *historyRecorder) foldLiveResets(wj, wb, wp uint64, live map[string]boomcodec.IfaceStat) {
+	if wj < r.lastWire.J {
+		r.carry.W.J += r.lastWire.J
+	}
+	if wb < r.lastWire.B {
+		r.carry.W.B += r.lastWire.B
+	}
+	if wp < r.lastWire.P {
+		r.carry.W.P += r.lastWire.P
+	}
+	r.lastWire = histCounts{J: wj, B: wb, P: wp}
+
+	if r.carry.I == nil {
+		r.carry.I = map[string]histIface{}
+	}
+	if r.lastIface == nil {
+		r.lastIface = map[string]histIface{}
+	}
+	for host, s := range live {
+		last := r.lastIface[host]
+		cb := r.carry.I[host]
+		if s.JSONBytes < last.J {
+			cb.J += last.J
+		}
+		if s.BoomBytes < last.B {
+			cb.B += last.B
+		}
+		if s.Payloads < last.P {
+			cb.P += last.P
+		}
+		newLast := histIface{J: s.JSONBytes, B: s.BoomBytes, P: s.Payloads}
+		if len(s.ByType) > 0 || len(last.T) > 0 {
+			if cb.T == nil {
+				cb.T = map[string]histCounts{}
+			}
+			newLast.T = map[string]histCounts{}
+			for k, ts := range s.ByType {
+				lc := last.T[k]
+				bc := cb.T[k]
+				if ts.JSONBytes < lc.J {
+					bc.J += lc.J
+				}
+				if ts.BoomBytes < lc.B {
+					bc.B += lc.B
+				}
+				if ts.Payloads < lc.P {
+					bc.P += lc.P
+				}
+				cb.T[k] = bc
+				newLast.T[k] = histCounts{J: ts.JSONBytes, B: ts.BoomBytes, P: ts.Payloads}
+			}
+		}
+		r.carry.I[host] = cb
+		r.lastIface[host] = newLast
+	}
 }
 
 // upsertBucket places cur into the tier at the bucket of width `width` seconds: if the newest entry
