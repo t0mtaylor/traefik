@@ -70,6 +70,7 @@ export type BoomTopIface = {
 export type BoomResponse = {
   degraded: boolean
   reason?: string
+  snapshotSourced?: boolean // valkey down => cumulative rebuilt from durable per-node snapshot files
   enabled?: boolean // BoomHTTP middleware configured OR payloads>0 (gates the nav tab)
   timestamp: number
   jsonBytes: number

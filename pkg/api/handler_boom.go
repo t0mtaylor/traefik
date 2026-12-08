@@ -108,6 +108,11 @@ type boomIfacePublishWire struct {
 type BOOMResponse struct {
 	Degraded bool   `json:"degraded"`
 	Reason   string `json:"reason,omitempty"`
+	// SnapshotSourced is true when valkey was unreachable and the cumulative view (nodes +
+	// interfaces) was rebuilt from the durable per-node snapshot files on the shared mount (other
+	// nodes) plus this instance's live counters, so the dashboard shows the last real cumulative
+	// instead of a hard 0 B. The request hot path is unaffected.
+	SnapshotSourced bool `json:"snapshotSourced,omitempty"`
 	// Enabled is true when a BoomHTTP middleware is configured on this instance OR any savings
 	// have been recorded (payloads > 0). Gates the dashboard BOOM tab — mirrors wafConn().found.
 	Enabled    bool                 `json:"enabled"`
@@ -226,6 +231,29 @@ func (h *Handler) getBOOM(rw http.ResponseWriter, request *http.Request) {
 	if resp.Nodes == nil {
 		resp.Nodes = map[string]*boomNode{}
 	}
+
+	// Degraded failback (valkey unreachable): the per-node WIRE cumulative that Savings would have
+	// returned is gone, so rebuild it from the durable per-node snapshot files on the shared mount
+	// (the recorder writes them every ~30s, independent of valkey). THIS node is left to the fresh
+	// local overlay below; only OTHER nodes come from their last snapshot, so there is no double-
+	// count. Net effect: the dashboard shows the last real cumulative, never a hard 0 B.
+	var snapLatest map[string]boomHistPoint
+	if resp.Degraded {
+		snapLatest = latestBoomSnapshot(conn.historyDir, boomTierSeg())
+		for node, pt := range snapLatest {
+			if node == conn.node {
+				continue
+			}
+			resp.Nodes[node] = &boomNode{
+				JSONBytes:  pt.W.J,
+				BoomBytes:  pt.W.B,
+				SavedBytes: int64(pt.W.J) - int64(pt.W.B),
+				Payloads:   pt.W.P,
+				NodeName:   node,
+			}
+			resp.SnapshotSourced = true
+		}
+	}
 	if localPayloads > 0 || resp.Nodes[conn.node] != nil {
 		resp.Nodes[conn.node] = &boomNode{
 			JSONBytes:  localJSON,
@@ -262,6 +290,33 @@ func (h *Handler) getBOOM(rw http.ResponseWriter, request *http.Request) {
 		defer icancel()
 		if ifaces, err := reader.Interfaces(ictx, ifacePrefix, ownIfaceKey); err == nil {
 			resp.Interfaces = ifaces
+		}
+	}
+	// Degraded failback for the HTTP plane: same rule as the nodes above — fold each OTHER node's
+	// last-snapshot per-interface cumulative in, so interfaces/byType are real not empty. conn.node
+	// is covered by the live InterfaceSavings overlay immediately below (no double-count).
+	if resp.Degraded {
+		if snapLatest == nil {
+			snapLatest = latestBoomSnapshot(conn.historyDir, boomTierSeg())
+		}
+		for node, pt := range snapLatest {
+			if node == conn.node {
+				continue
+			}
+			for name, hi := range pt.I {
+				bi := resp.Interfaces[name]
+				if bi == nil {
+					bi = &boomIface{}
+					resp.Interfaces[name] = bi
+				}
+				bi.JSONBytes += hi.J
+				bi.BoomBytes += hi.B
+				bi.Payloads += hi.P
+				for k, c := range hi.T {
+					addBoomType(&bi.ByType, k, c.J, c.B, c.P)
+				}
+				resp.SnapshotSourced = true
+			}
 		}
 	}
 	for name, s := range boomcodec.InterfaceSavings() {

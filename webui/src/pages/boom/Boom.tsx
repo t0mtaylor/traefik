@@ -305,7 +305,10 @@ export const BoomView = ({ data }: { data: BoomResponse }) => {
       {data.degraded && (
         <Card css={{ p: '$3', backgroundColor: '$orange3', border: '1px solid $colors$orange7' }} data-testid="boom-degraded">
           <Text css={{ color: '$orange11' }}>
-            BOOM data is degraded: {data.reason || 'valkey unreachable'}. Showing local / partial state.
+            BOOM data is degraded: {data.reason || 'valkey unreachable'}.{' '}
+            {data.snapshotSourced
+              ? 'Showing the last durable per-node snapshot (shared filesystem) plus this instance\u2019s live counters \u2014 real data that may lag, not a hard 0.'
+              : 'Showing local / partial state.'}
           </Text>
         </Card>
       )}

@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -395,5 +397,68 @@ func TestBoomDisabledWhenNoMiddlewareAndNoPayloads(t *testing.T) {
 	out := doBoom(t, h)
 	if out.Enabled && out.Payloads == 0 {
 		t.Fatal("enabled must be false with no middleware and no payloads")
+	}
+}
+
+// TestLatestBoomSnapshot verifies the degraded-failback helper returns the highest-T cumulative
+// point per node across the min/hour/day tiers in the durable snapshot files.
+func TestLatestBoomSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	hf := boomHistFile{
+		Node: "snapnode-a",
+		Min:  []boomHistPoint{histPt(100, 10, 4, 1, 10, 4, 1), histPt(300, 30, 12, 3, 30, 12, 3)},
+		Hour: []boomHistPoint{histPt(200, 20, 8, 2, 20, 8, 2)},
+	}
+	b, _ := json.Marshal(hf)
+	if err := os.WriteFile(filepath.Join(dir, dynamic.BoomHistoryFilePrefix+"snapnode-a.json"), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := latestBoomSnapshot(dir, "")
+	pt, ok := got["snapnode-a"]
+	if !ok {
+		t.Fatal("expected snapnode-a in snapshot")
+	}
+	if pt.T != 300 || pt.W.J != 30 {
+		t.Fatalf("expected latest T=300 J=30, got T=%d J=%d", pt.T, pt.W.J)
+	}
+}
+
+// TestBoomDegradedSnapshotFailback proves that when valkey is unreachable the cumulative view is
+// rebuilt from the durable per-node snapshot files (never a hard 0 B) and flagged snapshotSourced.
+func TestBoomDegradedSnapshotFailback(t *testing.T) {
+	dir := t.TempDir()
+	for _, n := range []string{"snapnode-a", "snapnode-b"} {
+		hf := boomHistFile{
+			Node: n,
+			Min:  []boomHistPoint{histPt(500, 1000, 400, 5, 800, 300, 4)},
+		}
+		b, _ := json.Marshal(hf)
+		if err := os.WriteFile(filepath.Join(dir, dynamic.BoomHistoryFilePrefix+n+".json"), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("BOOM_HISTORY_DIR", dir)
+
+	reader := &fakeBoomReader{err: errors.New("dial tcp: lookup ttdf-valkey-proxy: no such host")}
+	h := boomHandlerWith(boomMiddleware(), reader)
+	out := doBoom(t, h)
+
+	if !out.Degraded {
+		t.Fatal("expected degraded on valkey error")
+	}
+	if !out.SnapshotSourced {
+		t.Fatal("expected snapshotSourced=true (cumulative rebuilt from snapshot files)")
+	}
+	if out.Nodes["snapnode-a"] == nil || out.Nodes["snapnode-b"] == nil {
+		t.Fatalf("expected both snapshot nodes, got %v", out.Nodes)
+	}
+	if out.Nodes["snapnode-a"].JSONBytes != 1000 {
+		t.Fatalf("snapnode-a JSONBytes = %d, want 1000", out.Nodes["snapnode-a"].JSONBytes)
+	}
+	if out.Interfaces["ggs.example"] == nil {
+		t.Fatalf("expected ggs.example interface from snapshot, got %v", out.Interfaces)
+	}
+	if out.SavedBytes <= 0 {
+		t.Fatalf("degraded headline savedBytes=%d, want >0 (snapshot failback, never hard 0)", out.SavedBytes)
 	}
 }

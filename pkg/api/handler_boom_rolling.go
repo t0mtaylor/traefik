@@ -278,3 +278,26 @@ func readBoomHistoryDir(dir, tierSeg string) map[string][]boomHistPoint {
 	}
 	return series
 }
+
+// latestBoomSnapshot returns, per node, the most recent (highest-T) cumulative point from the
+// durable per-node snapshot files on the shared mount for this tier. Used by the /api/boom
+// degraded failback: when valkey is unreachable the cumulative view is rebuilt from these
+// last-known points (other nodes) plus the serving instance's live counters, so the dashboard
+// never shows a hard 0 B.
+func latestBoomSnapshot(dir, tierSeg string) map[string]boomHistPoint {
+	out := map[string]boomHistPoint{}
+	for node, pts := range readBoomHistoryDir(dir, tierSeg) {
+		var best boomHistPoint
+		found := false
+		for _, p := range pts {
+			if !found || p.T > best.T {
+				best = p
+				found = true
+			}
+		}
+		if found {
+			out[node] = best
+		}
+	}
+	return out
+}
