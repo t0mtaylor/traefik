@@ -56,6 +56,9 @@ type boomHTTP struct {
 	// accountBackendBoom also accounts (and correctly delivers) a BOOM body a backend already
 	// emitted, even when the client did not advertise Accept-Encoding: boom. See dynamic.BoomHTTP.
 	accountBackendBoom bool
+	// injectUpstreamBoom asks the backend for BOOM on the server-side hop (see dynamic.BoomHTTP),
+	// so the internal transport is BOOM for ALL traffic; only active in a native-decode build.
+	injectUpstreamBoom bool
 	types              []string
 
 	st       store
@@ -87,6 +90,7 @@ func New(ctx context.Context, next http.Handler, config dynamic.BoomHTTP, name s
 		quality:            config.Quality,
 		minLength:          config.MinLength,
 		accountBackendBoom: config.AccountBackendBoom,
+		injectUpstreamBoom: config.InjectUpstreamBoom,
 		types:              config.Types,
 		node:               resolveNode(config.Node),
 	}
@@ -139,9 +143,20 @@ func resolveNode(configured string) string {
 // emitted); otherwise it is a transparent pass-through.
 func (m *boomHTTP) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	accepts := acceptsBoom(req)
-	if !accepts && !m.accountBackendBoom {
+	// Upstream BOOM injection: when enabled, this build can decode native BOOM, and the CLIENT did
+	// not itself advertise boom, request BOOM from the backend on the server-side hop. finish() then
+	// decodes the BOOM body to the original bytes, so the internal leg is BOOM while the browser
+	// still gets a safe encoding. Gated on boom.NativeAvailable() so a pure-Go (CGO-off) build never
+	// injects a body it cannot decode.
+	inject := m.injectUpstreamBoom && !accepts && boom.NativeAvailable()
+	if !accepts && !m.accountBackendBoom && !inject {
 		m.next.ServeHTTP(rw, req)
 		return
+	}
+	var savedAE string
+	if inject {
+		savedAE = req.Header.Get("Accept-Encoding")
+		req.Header.Set("Accept-Encoding", "boom")
 	}
 	wrapper := &responseWriter{
 		ResponseWriter:    rw,
@@ -151,6 +166,13 @@ func (m *boomHTTP) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		iface:             ifaceHost(req),
 	}
 	m.next.ServeHTTP(wrapper, req)
+	if inject {
+		// Restore the client's real Accept-Encoding BEFORE finish() unwinds the decoded body up to
+		// the OUTER compress middleware, so compress re-encodes with the client's gzip/br (not the
+		// "boom" we injected for the backend). For a buffered response nothing is written to the
+		// chain until finish(), so this restore is observed by compress at write time.
+		req.Header.Set("Accept-Encoding", savedAE)
+	}
 	wrapper.finish()
 }
 

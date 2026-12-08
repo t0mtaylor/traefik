@@ -1,0 +1,11 @@
+FROM alpine:3.23
+# libstdc++: the CGO binary links -lstdc++ (boom-format-go native cgo LDFLAGS); the
+# self-contained libboom_lz.so statically carries zstd/lzma/brotli so only libc + libstdc++ remain.
+RUN apk add --no-cache --no-progress ca-certificates tzdata libstdc++
+# musl's loader searches /usr/lib by default, so the bundled codec resolves with no LD_LIBRARY_PATH.
+COPY ./plugins/native/libboom_lz.so /usr/lib/libboom_lz.so
+COPY ./dist/linux/amd64/traefik /usr/local/bin/traefik
+RUN ln -sf /usr/local/bin/traefik /traefik
+EXPOSE 80
+VOLUME ["/tmp"]
+ENTRYPOINT ["/usr/local/bin/traefik"]

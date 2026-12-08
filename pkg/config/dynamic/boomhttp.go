@@ -117,6 +117,17 @@ type BoomHTTP struct {
 	// middleware then only counts the client->Traefik direction, as before.
 	AccountBackendBoom bool `json:"accountBackendBoom,omitempty" toml:"accountBackendBoom,omitempty" yaml:"accountBackendBoom,omitempty" export:"true"`
 
+	// InjectUpstreamBoom, when true AND this build can decode native BOOM (NativeAvailable), makes
+	// the middleware request BOOM from the backend on the server-side hop: it sets the upstream
+	// Accept-Encoding to "boom" for a client that did NOT itself advertise boom, then decodes the
+	// BOOM response to the original bytes before delivery, restoring the client's Accept-Encoding so
+	// an OUTER compress middleware re-encodes gzip/br for the browser. This makes the internal
+	// transport BOOM for ALL traffic (not only boom-aware clients), so css/js/html savings are
+	// accounted per type on the /api/boom dashboard. Requires a CGO -tags boom_native build with
+	// libboom_lz bundled; in a pure-Go build NativeAvailable() is false and injection is a no-op.
+	// Default false (zero value): no upstream negotiation change, as before.
+	InjectUpstreamBoom bool `json:"injectUpstreamBoom,omitempty" toml:"injectUpstreamBoom,omitempty" yaml:"injectUpstreamBoom,omitempty" export:"true"`
+
 	// ValkeyAddr is a single-node valkey host:port for publishing per-node savings (optional).
 	ValkeyAddr string `json:"valkeyAddr,omitempty" toml:"valkeyAddr,omitempty" yaml:"valkeyAddr,omitempty"`
 	// ValkeySentinels is the list of sentinel host:port endpoints for an HA deployment.
