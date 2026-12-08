@@ -20,12 +20,15 @@ package boomhttp
 //
 // CONTINUITY ACROSS RESTART: process counters reset to zero on restart, so a naive current-minus-
 // past over a restart boundary would go negative and the long windows would collapse. On startup
-// the recorder LOADS its own last snapshot and seeds a CARRY baseline from the per-field HIGH-WATER
-// across the loaded buckets (see highWaterPoint — not the newest-by-time point, which can under-count
-// and make the series dip); every sample records carry + live counters, and any in-process live
-// regression is folded into carry (see foldLiveResets). The persisted series is therefore monotone
-// non-decreasing across restarts, so current-minus-past is always a valid (>=0) window delta. As a
-// read-side safety net the dashboard also heals a dipped series via normalizeBoomSeriesResets.
+// the recorder LOADS its own last snapshot and seeds a CARRY baseline from the newest recorded
+// cumulative (see latestPoint); every sample records carry + live counters, and any in-process live
+// regression is folded into carry (see foldLiveResets). In the normal case this keeps the series
+// continuous across a restart with no jump. If a restart's newest bucket under-counted (e.g. it was
+// written while valkey was down), the series DIPS instead — and the read side heals that: the
+// dashboard's normalizeBoomSeriesResets turns any downward dip into one continuous monotone counter
+// (offset accumulation), so current-minus-past is a valid window delta even across resets. We rely on
+// that read-side heal rather than a high-water carry, which would RAISE the series at each restart and
+// be miscounted by normalizeBoomSeriesResets as real traffic (inflated windows).
 //
 // EVERYTHING here runs on a background ticker — never the request hot path. All valkey and file
 // I/O is bounded (tiny timeouts, capped buckets) and fail-soft: if valkey is down or the file is
@@ -165,55 +168,29 @@ func (r *historyRecorder) load() {
 		return
 	}
 	r.min, r.hour, r.day = hf.Min, hf.Hour, hf.Day
-	// Seed carry from the per-field HIGH-WATER across all loaded points, NOT the newest-by-time
-	// point. A restart zeroes the live counters; if the newest persisted bucket held a LOWER
-	// cumulative than an older bucket (e.g. it was written during a degraded/valkey-down window, or
-	// the tiers disagree), a newest-by-time carry would make post-restart samples dip below the older
-	// high -> a non-monotone series -> windows saturate to 0 until the counter climbs back (up to the
-	// ~2-month day-tier cap). High-water carry keeps the series monotone across the restart boundary.
-	r.carry = highWaterPoint(r.min, r.hour, r.day)
+	// Seed carry from the NEWEST-by-time point (the running cumulative at shutdown), so a normal
+	// restart continues the series smoothly (carry+live has no jump). We deliberately do NOT use a
+	// per-field high-water here: that would RAISE the series at every restart, and the read-side
+	// normalizeBoomSeriesResets (which turns any downward dip into a continuous monotone series via
+	// offset accumulation) would then miscount that upward jump as real traffic -> inflated windows.
+	// The degraded/under-counted-newest case (a bucket written while valkey was down) instead shows
+	// up as a DIP in the persisted series, which normalizeBoomSeriesResets heals correctly on read.
+	r.carry = latestPoint(r.min, r.hour, r.day)
 }
 
-// highWaterPoint returns the per-field maximum cumulative across every bucket in the given tiers —
-// the high-water baseline used as carry on startup. Because window values are DELTAS, this uniform
-// offset does not affect any window result (and it is not surfaced as a cumulative total — the Live
-// totals come from the live boomcodec counters, not this series); it only guarantees the post-restart
-// series never dips below a prior process's peak, so differencing stays monotone across restarts.
-func highWaterPoint(tiers ...[]histPoint) histPoint {
-	maxU := func(a, b uint64) uint64 {
-		if b > a {
-			return b
-		}
-		return a
-	}
-	hw := histPoint{I: map[string]histIface{}}
+// latestPoint returns the newest (max-T) snapshot across the tiers — the running cumulative total,
+// used as the carry baseline. Its T is irrelevant to the caller (only W and I are used).
+func latestPoint(tiers ...[]histPoint) histPoint {
+	var best histPoint
 	for _, t := range tiers {
-		for _, p := range t {
-			hw.W.J = maxU(hw.W.J, p.W.J)
-			hw.W.B = maxU(hw.W.B, p.W.B)
-			hw.W.P = maxU(hw.W.P, p.W.P)
-			for host, hi := range p.I {
-				base := hw.I[host]
-				base.J = maxU(base.J, hi.J)
-				base.B = maxU(base.B, hi.B)
-				base.P = maxU(base.P, hi.P)
-				if len(hi.T) > 0 {
-					if base.T == nil {
-						base.T = map[string]histCounts{}
-					}
-					for kind, tc := range hi.T {
-						bc := base.T[kind]
-						bc.J = maxU(bc.J, tc.J)
-						bc.B = maxU(bc.B, tc.B)
-						bc.P = maxU(bc.P, tc.P)
-						base.T[kind] = bc
-					}
-				}
-				hw.I[host] = base
+		if len(t) > 0 {
+			p := t[len(t)-1]
+			if p.T >= best.T {
+				best = p
 			}
 		}
 	}
-	return hw
+	return best
 }
 
 func (r *historyRecorder) loop(ctx context.Context) {

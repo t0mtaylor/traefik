@@ -60,11 +60,13 @@ func TestHistoryFilePersistAndCarry(t *testing.T) {
 	}
 }
 
-// TestHistoryCarryIsHighWaterNotNewest proves load() seeds carry from the per-field HIGH-WATER across
-// buckets, NOT the newest-by-time point. If the newest bucket under-counts (e.g. written during a
-// degraded window), a newest-by-time carry would make post-restart samples dip below the older high,
-// yielding a non-monotone series and windows stuck at 0. High-water carry prevents that.
-func TestHistoryCarryIsHighWaterNotNewest(t *testing.T) {
+// TestHistoryCarryIsLatestByTimeNotHighWater proves load() seeds carry from the NEWEST-by-time point
+// (the running cumulative at shutdown), NOT a per-field high-water. A high-water carry would RAISE the
+// series at a restart; combined with the read-side normalizeBoomSeriesResets (which treats a downward
+// dip as a reset and offsets it), that upward jump would be miscounted as real traffic -> inflated
+// windows. latestPoint keeps the series continuous; a degraded/under-counted newest instead shows up
+// as a dip that the reader heals (see TestComputeBoomWindowsCounterReset in pkg/api).
+func TestHistoryCarryIsLatestByTimeNotHighWater(t *testing.T) {
 	dir := t.TempDir()
 	file := filepath.Join(dir, dynamic.BoomHistoryFilePrefix+"mx01.json")
 	hf := histFile{Node: "mx01", Tier: "int", Updated: 2000, Min: []histPoint{
@@ -84,17 +86,18 @@ func TestHistoryCarryIsHighWaterNotNewest(t *testing.T) {
 	}
 	r := &historyRecorder{node: "mx01", tier: "int", dir: dir, file: file}
 	r.load()
-	// Must be the HIGH-WATER (500/5000/5000), NOT the newest-by-time low point (50/500/500).
-	if r.carry.W.J != 500 || r.carry.W.B != 100 || r.carry.W.P != 5 {
-		t.Fatalf("carry wire not high-water: %#v (want J=500)", r.carry.W)
+	// Must be the NEWEST-by-time point (50/500/500), NOT the older high-water (500/5000/5000).
+	if r.carry.W.J != 50 || r.carry.W.B != 10 || r.carry.W.P != 1 {
+		t.Fatalf("carry wire not newest-by-time: %#v (want J=50, NOT high-water 500)", r.carry.W)
 	}
-	if r.carry.I["ggs.example"].J != 5000 || r.carry.I["ggs.example"].T["html"].J != 5000 {
-		t.Fatalf("carry iface/byType not high-water: %#v (want J=5000)", r.carry.I["ggs.example"])
+	if r.carry.I["ggs.example"].J != 500 || r.carry.I["ggs.example"].T["html"].J != 500 {
+		t.Fatalf("carry iface/byType not newest-by-time: %#v (want J=500, NOT high-water 5000)", r.carry.I["ggs.example"])
 	}
 }
 
 // TestFoldLiveResets proves an IN-PROCESS live-counter reset is folded into carry so carry+live never
-// regresses (the process-restart case is covered by high-water carry; this is the mid-process guard).
+// regresses (a process RESTART is handled by latestPoint carry + the read-side reset heal; this is the
+// mid-process guard).
 func TestFoldLiveResets(t *testing.T) {
 	r := &historyRecorder{}
 	live1 := map[string]boomcodec.IfaceStat{"ggs": {JSONBytes: 1000, BoomBytes: 200, Payloads: 10,
