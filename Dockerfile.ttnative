@@ -40,6 +40,11 @@ WORKDIR /b
 COPY plugins/cpp/include/ ./plugins/cpp/include/
 COPY plugins/native/     ./plugins/native/
 WORKDIR /b/plugins/native
+# LOAD CAP (lead 2026-12-09): serialize this heavy C++ compile AFTER the webui stage so the two don't
+# run concurrently on the prod manager (the uncapped build peaked load ~18/8c). The marker file is
+# unused — it only creates a BuildKit ordering edge (webui -> native -> gobuild = strictly serial
+# heavy stages). Peak load then ~= a single stage (<=~8), not the sum.
+COPY --from=webui /src/webui/package.json /tmp/.after-webui
 # self-contained: -static-libstdc++ -static-libgcc + static zstd/lzma/brotli + a boom_* version-script
 #  => libboom_lz.so's ONLY runtime dependency is libc.musl. The target runs LDD_CHECK, which FAILS on
 #  any unresolved dep. This is the proven d96b08a2 musl recipe, compiled FRESH from vendored source.
@@ -80,9 +85,11 @@ ARG BDATE=unknown
 # cgo LDFLAGS carry a dynamic -lstdc++, so the binary NEEDs libstdc++ and the runtime (stage 4) ships
 # it — the PROVEN linkage (matches the deployed image). We do NOT -static-libstdc++ the Go binary
 # (musl static-libstdc++ edge cases, no gain; the .so's C-ABI isolates the two libstdc++ runtimes).
-ENV CGO_ENABLED=1 GOOS=linux GOARCH=amd64 GOTOOLCHAIN=local
+# GOMAXPROCS + go build -p 4: cap the Go compiler's parallelism to ~half the 8 cores so this (the
+# heaviest stage) holds peak load to ~<=8 on the prod manager (lead's load cap 2026-12-09).
+ENV CGO_ENABLED=1 GOOS=linux GOARCH=amd64 GOTOOLCHAIN=local GOMAXPROCS=4
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
-    go build -tags boom_native \
+    go build -p 4 -tags boom_native \
       -ldflags "-s -w -X github.com/traefik/traefik/v3/pkg/version.Version=${VER} -X github.com/traefik/traefik/v3/pkg/version.Codename=cheddar -X github.com/traefik/traefik/v3/pkg/version.BuildDate=${BDATE} -X github.com/traefik/traefik/v3/pkg/version.Build=${SHA}" \
       -o /out/traefik ./cmd/traefik
 
