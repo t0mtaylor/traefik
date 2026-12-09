@@ -1,22 +1,37 @@
 # syntax=docker/dockerfile:1
-# Hermetic BOOM-native INT traefik image. libboom_lz.so is COMPILED FROM VENDORED SOURCE
-# (plugins/native @1e10075b) inside stage 1 — NOT a committed/prebuilt .so. A prebuilt .so
-# drifting off HEAD was the 2026-12-09 stale-.so incident root cause; building it in-image closes it.
+# Hermetic BOOM-native INT traefik image, built NATIVE amd64 on mx01 (owner-authorized 2026-12-09;
+# wiring an M1 fork Jenkins job is a later durable follow-up). libboom_lz.so is COMPILED FROM VENDORED
+# SOURCE (plugins/native @1e10075b) in stage 2 — never a prebuilt .so. A prebuilt .so drifting off
+# HEAD was the 2026-12-09 stale-.so incident root cause; building it in-image closes it.
 #
-# ONE alpine minor throughout = 3.23 (deployed swarm runtime is Alpine 3.23.8; the .so is MUSL and
-# its ABI must match the runtime's musl — the same-alpine-minor invariant, boom_build 2026-12-09).
+# ONE alpine minor for the MUSL artifact path = 3.23 (deployed runtime is Alpine 3.23.8; the .so and
+# the cgo go binary are musl and their ABI must match the runtime — the same-alpine-minor invariant).
+# The webui stage (node) is unconstrained by that — it only emits static JS/HTML.
 #
-# TARGET PLATFORM = linux/amd64 (mx swarm is amd64). On an amd64 build host (mx01) a plain
-# `docker build` is native. On an arm64 host (M1) you MUST cross-build, else the image is arm64:
-#   DOCKER_BUILDKIT=1 docker buildx build --platform linux/amd64 --load ...   (see build-native-3720.sh BUILDX=1)
+# Target = linux/amd64. mx01 is native amd64, so a plain `docker build` produces it directly — NO
+# buildx/QEMU/cross-build (dropped: host is settled as amd64). On an arm64 host you would instead need
+# `docker buildx --platform linux/amd64` for stages 2+3; not used here.
 #
-# [TODO before the production build — boom_build]: digest-pin the two base images
-#   (alpine:3.23@sha256:... , golang:1.27-alpine3.23@sha256:...) for true hermeticity. Tags left here
-#   as placeholders; pin to the exact images the canary is built against.
+# [TODO pre-production — boom_build]: digest-pin the base images (node:26-alpine3.24@sha256:...,
+# alpine:3.23@sha256:..., golang:1.27-alpine3.23@sha256:...) for full hermeticity. Tags here for now.
 
-# ---------- Stage 1: native — compile the self-contained libboom_lz.so from source ----------
+# ---------- Stage 1: webui — build webui/static (NOT git-tracked; traefik go:embeds it) ----------
+# Mirrors the fork's own webui/buildx.Dockerfile deps setup (node 26, corepack 0.36.0, yarn berry),
+# then runs the vite build (outDir ./static). Relying on an un-committed on-disk webui/static is the
+# non-reproducible drift we are killing, so it is built fresh here every time.
+FROM node:26-alpine3.24 AS webui
+ENV WEBUI_DIR=/src/webui VITE_APP_BASE_URL="" VITE_APP_BASE_API_URL="/api"
+WORKDIR $WEBUI_DIR
+RUN npm i -g corepack@0.36.0 --ignore-scripts
+# deps first for layer caching; --all (NOT --production) so vite/tsc dev deps are present for the build
+COPY webui/package.json webui/yarn.lock webui/.yarnrc.yml ./
+RUN yarn workspaces focus --all
+COPY webui/ ./
+RUN yarn build
+
+# ---------- Stage 2: native — compile the self-contained libboom_lz.so from source ----------
 FROM alpine:3.23 AS native
-RUN apk add --no-cache --no-progress build-base clang make \
+RUN apk add --no-cache --no-progress build-base clang make binutils \
       zstd-dev zstd-static xz-dev xz-static brotli-dev brotli-static
 WORKDIR /b
 # Makefile INCLUDES=-I../cpp/include, so cpp/include must sit beside plugins/native.
@@ -25,11 +40,10 @@ COPY plugins/native/     ./plugins/native/
 WORKDIR /b/plugins/native
 # self-contained: -static-libstdc++ -static-libgcc + static zstd/lzma/brotli + a boom_* version-script
 #  => libboom_lz.so's ONLY runtime dependency is libc.musl. The target runs LDD_CHECK, which FAILS on
-#  any unresolved dep (a check that cannot fail is not a check — 2026-11-21).
+#  any unresolved dep. This is the proven d96b08a2 musl recipe, compiled FRESH from vendored source.
 RUN make self-contained
 # Assert the FFI surface == 13900 (plugins/native/ffi-version-ledger.json "current"), the version the
-# vendored boom-format-go gates on. boom_ffi_version() is a C entry point; a probe links the freshly
-# built .so. A BuildKit heredoc keeps the C source escaping-free (needs DOCKER_BUILDKIT=1).
+# vendored boom-format-go gates on. A BuildKit heredoc keeps the C probe escaping-free.
 RUN <<'PROBE'
 set -e
 cat > /tmp/ffi_probe.c <<'C'
@@ -40,39 +54,39 @@ C
 cc -I. -L. -o /tmp/ffi_probe /tmp/ffi_probe.c -lboom_lz
 V="$(LD_LIBRARY_PATH=. /tmp/ffi_probe)"
 echo "boom_ffi_version=$V"
-[ "$V" = "13900" ] || { echo "FATAL: boom_ffi_version $V != 13900 (ledger drift — vendored source is not @HEAD)"; exit 1; }
+[ "$V" = "13900" ] || { echo "FATAL: boom_ffi_version $V != 13900 (vendored source is not @HEAD)"; exit 1; }
 PROBE
+# NEEDED proof (informational): the .so must show libc.musl only (no libstdc++/brotli/lzma/zstd).
+RUN echo "--- libboom_lz.so NEEDED ---"; readelf -d libboom_lz.so | grep -E 'NEEDED|SONAME' || true
 
-# ---------- Stage 2: gobuild — ./cmd/traefik with CGO + -tags boom_native, linked to the HEAD .so ----------
+# ---------- Stage 3: gobuild — ./cmd/traefik with CGO + -tags boom_native, linked to the HEAD .so ----------
 FROM golang:1.27-alpine3.23 AS gobuild
 RUN apk add --no-cache --no-progress build-base
 WORKDIR /go/src/traefik
-# Full fork context. webui/static MUST already be built into the context (traefik go:embeds it at
-# compile time) — build-native-3720.sh builds webui before this. A .dockerignore for .git speeds this.
+# Full fork context (go.mod + local replaces third_party/*). A .dockerignore for .git would speed this.
 COPY . .
-# Put the freshly built .so where the cgo directive expects it:
+# Fresh webui/static (stage 1) overlays any stale on-disk copy; traefik go:embeds webui/static.
+COPY --from=webui  /src/webui/static                ./webui/static
+# Fresh .so where the cgo directive resolves it:
 #   #cgo LDFLAGS: -L${SRCDIR}/../../plugins/native ...  (from third_party/boom-format-go, 2-deep)
-#   => /go/src/traefik/plugins/native . The link resolves boom_* against the HEAD-built .so, no stale copy.
-COPY --from=native /b/plugins/native/libboom_lz.so ./plugins/native/libboom_lz.so
+#   => /go/src/traefik/plugins/native . The link resolves boom_* against the HEAD-built .so.
+COPY --from=native /b/plugins/native/libboom_lz.so  ./plugins/native/libboom_lz.so
 ARG VER=v3.7.20
 ARG SHA=dev
 ARG BDATE=unknown
-# CGO_ENABLED=1 + boom_native pulls the native encode/decode path (0x16/0x27/0x28/0x29).
-# [DECISION c — libstdc++]: the vendored cgo LDFLAGS carry -lstdc++, so the binary dynamically needs
-#  libstdc++ and the runtime stage ships it (PROVEN — matches the deployed f43e8b332 image). To reach
-#  binary NEEDED=libc.musl-only (boom_build's goal), add CGO_LDFLAGS="-static-libstdc++ -static-libgcc"
-#  here and drop libstdc++ from stage 3 — DEFERRED past the first canary (musl+go static-libstdc++ risk);
-#  boom_build to confirm before fleet-roll.
-ENV CGO_ENABLED=1 GOOS=linux GOTOOLCHAIN=local
+# CGO_ENABLED=1 + boom_native pulls the native encode/decode path (0x16/0x27/0x28/0x29). The vendored
+# cgo LDFLAGS carry a dynamic -lstdc++, so the binary NEEDs libstdc++ and the runtime (stage 4) ships
+# it — the PROVEN linkage (matches the deployed image). We do NOT -static-libstdc++ the Go binary
+# (musl static-libstdc++ edge cases, no gain; the .so's C-ABI isolates the two libstdc++ runtimes).
+ENV CGO_ENABLED=1 GOOS=linux GOARCH=amd64 GOTOOLCHAIN=local
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
     go build -tags boom_native \
       -ldflags "-s -w -X github.com/traefik/traefik/v3/pkg/version.Version=${VER} -X github.com/traefik/traefik/v3/pkg/version.Codename=cheddar -X github.com/traefik/traefik/v3/pkg/version.BuildDate=${BDATE} -X github.com/traefik/traefik/v3/pkg/version.Build=${SHA}" \
       -o /out/traefik ./cmd/traefik
 
-# ---------- Stage 3: runtime — alpine 3.23 + the built .so + the built binary ----------
+# ---------- Stage 4: runtime — alpine 3.23 + the built .so + the built binary (unchanged linkage) ----------
 FROM alpine:3.23
-# libstdc++: the CGO binary's vendored LDFLAGS carry -lstdc++ (dynamic) — see DECISION c above. The
-# self-contained .so itself needs only libc.musl (its libstdc++ is static+local via the version script).
+# libstdc++: for the Go binary's dynamic -lstdc++ (required regardless of the .so, which is self-contained).
 RUN apk add --no-cache --no-progress ca-certificates tzdata libstdc++
 # musl's loader searches /usr/lib by default, so the codec resolves with no LD_LIBRARY_PATH.
 COPY --from=native  /b/plugins/native/libboom_lz.so /usr/lib/libboom_lz.so

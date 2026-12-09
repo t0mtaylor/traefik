@@ -191,14 +191,27 @@ func TestCompressesEligibleResponse(t *testing.T) {
 	if !boom.IsValidBoom(out) {
 		t.Fatal("compressed body is not valid BOOM")
 	}
-	// Round-trips via boom.Decode.
-	decoded, err := boom.Decode(out)
+	// Round-trips to the ORIGINAL JSON regardless of which native format EncodeForHTTP chose for a
+	// ~9.6 KB JSON body (Binary Object value tree, or a byte-yielding Micro/streaming/quantum frame):
+	// assert the REAL invariant — the decoded JSON has 120 elements — not a specific wire format.
+	// The chosen flag is logged for visibility (conformance confirms it empirically), never asserted.
+	db, err := boom.DecodeBody(out)
 	if err != nil {
-		t.Fatalf("boom.Decode: %v", err)
+		t.Fatalf("boom.DecodeBody: %v", err)
 	}
-	arr, ok := decoded.([]any)
-	if !ok || len(arr) != 120 {
-		t.Fatalf("decoded shape wrong: %T len=%d", decoded, func() int { a, _ := decoded.([]any); return len(a) }())
+	t.Logf("eligible JSON encoded as flag %v (%d B -> %d B)", db.Format, len(body), len(out))
+	var arr []any
+	if db.IsValue {
+		a, ok := db.Value.([]any)
+		if !ok {
+			t.Fatalf("decoded value is not a JSON array: %T", db.Value)
+		}
+		arr = a
+	} else if err := json.Unmarshal(db.Bytes, &arr); err != nil {
+		t.Fatalf("decoded bytes are not JSON: %v", err)
+	}
+	if len(arr) != 120 {
+		t.Fatalf("decoded JSON has %d elements, want 120", len(arr))
 	}
 }
 

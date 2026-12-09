@@ -3,15 +3,21 @@
 //
 // When a client advertises `Accept-Encoding: boom`, the middleware buffers the downstream
 // response and, if the body is an eligible Content-Type and at least MinLength bytes, re-encodes
-// it with the pure-Go boom-format codec and sets Content-Encoding/Vary/X-Boom-* headers per
-// docs/BOOM-HTTP-COMPRESSION-PIPELINE.md. Everything else passes through byte-for-byte. It never
+// it via the shared BOOM strategy (see Encode engine below) and sets Content-Encoding/Vary/X-Boom-*
+// headers per docs/BOOM-HTTP-COMPRESSION-PIPELINE.md. Everything else passes through byte-for-byte. It never
 // blocks, delays meaningfully, or errors the request: on any encode failure or size expansion it
 // writes the original body.
 //
-// Pure Go / CGO_ENABLED=0: the reference plugin used the library's native (cgo) encoders
-// (BinaryEncodeNative / TextEncode*Native / QuantumEncodeBinaryNative), which are excluded at
-// CGO_ENABLED=0. This port uses only the pure-Go paths — boom.Encode for JSON bodies and
-// boom.TextEncode for other text — so it compiles and runs under CGO_ENABLED=0.
+// Encode engine: the shared strategy (integrations/proxies/shared, boomproxy.Server.Encode via
+// boom.EncodeForHTTP), which dispatches by Content-Type + size to the correct native BOOM format
+// (streaming 0x81 / Micro / Binary Object / Quantum) when built -tags boom_native with libboom_lz
+// linked, and fails OPEN (sends the original body) when native is unavailable (CGO_ENABLED=0 build,
+// where boom.EncodeForHTTP's native path is the fail-closed stub). This REPLACES the earlier pure-Go
+// subset (boom.Encode / boom.TextEncode), which only ever emitted Binary Object / rANS text and was
+// the documented old bug. The WebText 0x28 primed-PPMd lane path is DISABLED here (WebText.Disabled):
+// 0x28 is edge-off by fleet decision and its per-lane ~734 MiB footprint is a no-go on the
+// RSS-sensitive mx nodes; decode stays all-flags (boom.DecodeBody) regardless, so a 0x28 body a
+// backend emits is still decoded.
 //
 // Savings accounting: each compressed response feeds its original-vs-compressed byte delta into
 // pkg/boomcodec, and a background goroutine publishes this node's cumulative boomcodec.Savings()
@@ -20,7 +26,6 @@
 package boomhttp
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"net"
@@ -31,6 +36,7 @@ import (
 
 	"github.com/rs/zerolog/log"
 	boom "github.com/t0mtaylor/boom-format-go"
+	boomproxy "github.com/t0mtaylor/boom-format/integrations/proxies/shared"
 	"github.com/traefik/traefik/v3/pkg/boomcodec"
 	"github.com/traefik/traefik/v3/pkg/config/dynamic"
 	"github.com/traefik/traefik/v3/pkg/instanceinfo"
@@ -42,24 +48,49 @@ const (
 	// savingsTTL is a few publish intervals of headroom, so a stopped node goes stale and drops
 	// out of the dashboard aggregate.
 	savingsTTL = 30 * time.Second
-	// jsonThreshold mirrors the reference plugin split between object-encode (small) and the
-	// text path; here it only selects the encode strategy, both pure Go.
-	jsonSmallThreshold = 10240
 )
+
+// Decode output budget for the inject (backend-BOOM -> plain-client) path. boom-format-go already
+// enforces this same input-tied bound INSIDE each decoder (boom_lz_ffi BOOM_TEXT_DECLARED_K / FLOOR,
+// pure-Go BoBudgetK), so the decoders never hand back more than K*input; this middleware-level budget
+// mirrors those as defense-in-depth and is the SOLE bound on the one output the in-process decoders
+// do not measure: the json.Marshal of a decoded value tree. Output is bounded against the INPUT,
+// never a length the frame declares (boom-hostile-vectors rule 1): ceiling = min(hardCap,
+// max(floor, perByte*in)). Over it, the ORIGINAL frame passes through untouched — fail-open.
+const (
+	decodeBudgetHardCap int64 = 256 << 20 // 256 MiB absolute ceiling
+	decodeBudgetFloor   int64 = 64 << 10  // 64 KiB floor for a tiny frame
+	decodeBudgetPerByte int64 = 1024      // K: output may be at most 1024x the input
+)
+
+// decodeBudget is the most decoded output the inject path will EMIT for an inBytes frame.
+func decodeBudget(inBytes int) int64 {
+	b := int64(inBytes) * decodeBudgetPerByte
+	if b < decodeBudgetFloor {
+		b = decodeBudgetFloor
+	}
+	if b > decodeBudgetHardCap {
+		b = decodeBudgetHardCap
+	}
+	return b
+}
 
 // boomHTTP is the BOOM compression middleware.
 type boomHTTP struct {
-	next      http.Handler
-	name      string
-	quality   int
-	minLength int
+	next    http.Handler
+	name    string
+	quality int
 	// accountBackendBoom also accounts (and correctly delivers) a BOOM body a backend already
 	// emitted, even when the client did not advertise Accept-Encoding: boom. See dynamic.BoomHTTP.
 	accountBackendBoom bool
 	// injectUpstreamBoom asks the backend for BOOM on the server-side hop (see dynamic.BoomHTTP),
 	// so the internal transport is BOOM for ALL traffic; only active in a native-decode build.
 	injectUpstreamBoom bool
-	types              []string
+
+	// srv is the shared BOOM strategy server (integrations/proxies/shared): content-type -> native
+	// format dispatch with lane-bounded concurrency + an encode-once cache, fail-open. ONE per
+	// process (lanes/cache are process-wide). WebText (0x28) is disabled, so no PPMd lanes exist.
+	srv *boomproxy.Server
 
 	st       store
 	node     string
@@ -84,14 +115,30 @@ func New(ctx context.Context, next http.Handler, config dynamic.BoomHTTP, name s
 		prefix = dynamic.BoomHTTPDefaultSavingsPrefix
 	}
 
+	// Build the shared strategy server ONCE. WebText (0x28 primed-PPMd lane path) is DISABLED: 0x28
+	// is edge-off by fleet decision and its ~734 MiB-per-lane footprint is unacceptable on the
+	// RSS-sensitive mx nodes. With Web disabled, Server.Encode routes every eligible body through the
+	// shared strategy (boom.EncodeForHTTP: native streaming 0x81 / Micro / Binary Object / Quantum
+	// when built -tags boom_native, fail-open otherwise) — no lanes, no PPMd. ServerFor never errors
+	// with Disabled:true, but handle err defensively.
+	strategyCfg := boomproxy.Config{
+		Quality:        config.Quality,
+		MinLength:      config.MinLength,
+		MicroThreshold: boom.DefaultMicroThreshold,
+		Types:          config.Types,
+	}.WithDefaults()
+	srv, _, err := boomproxy.ServerFor(boomproxy.WebTextOptions{Disabled: true}, strategyCfg)
+	if err != nil {
+		log.Error().Err(err).Str("mw", name).Msg("boomhttp: boom strategy server init failed; encode path off")
+	}
+
 	m := &boomHTTP{
 		next:               next,
 		name:               name,
 		quality:            config.Quality,
-		minLength:          config.MinLength,
 		accountBackendBoom: config.AccountBackendBoom,
 		injectUpstreamBoom: config.InjectUpstreamBoom,
-		types:              config.Types,
+		srv:                srv,
 		node:               resolveNode(config.Node),
 	}
 	// Both the node-totals key AND the per-interface key are TIER-SCOPED (boom:savings:<tier>:<node>
@@ -161,7 +208,6 @@ func (m *boomHTTP) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	wrapper := &responseWriter{
 		ResponseWriter:    rw,
 		m:                 m,
-		buf:               &bytes.Buffer{},
 		clientAcceptsBoom: accepts,
 		iface:             ifaceHost(req),
 	}
@@ -355,14 +401,15 @@ type responseWriter struct {
 	http.ResponseWriter
 
 	m                 *boomHTTP
-	buf               *bytes.Buffer
+	col               *boomproxy.Collector // bounded body collector (CollectMax); nil until first Write
 	statusCode        int
 	contentType       string
 	contentEncoding   string
 	wroteHeader       bool
 	clientAcceptsBoom bool
 	iface             string
-	stream            bool // true => body written straight to the underlying writer, not buffered
+	stream            bool // true => body written straight to the underlying writer (over-cap or pass-through)
+	decoding          bool // true => buffered for the inject decode path; uses the (larger) decode cap
 	accounted         bool // per-interface savings already recorded for this response
 }
 
@@ -392,7 +439,9 @@ func (w *responseWriter) WriteHeader(statusCode int) {
 		// Rare: a BOOM body bound for a client that did NOT advertise BOOM. Buffer it so finish()
 		// can decode it to the original bytes before delivery. (In this fleet wa strips upstream
 		// Accept-Encoding, and a backend only emits BOOM when the client advertised it, so this
-		// branch is effectively unreachable — kept for correctness.)
+		// branch is effectively unreachable — kept for correctness.) The decode collector holds the
+		// WHOLE frame, so it uses the (larger) decode cap, not the encode CollectMax.
+		w.decoding = true
 		return
 	}
 	if !w.clientAcceptsBoom {
@@ -412,7 +461,40 @@ func (w *responseWriter) Write(data []byte) (int, error) {
 	if w.stream {
 		return w.ResponseWriter.Write(data)
 	}
-	return w.buf.Write(data)
+	// Bounded buffering (ported from canonical boom.go): collect up to the cap, then — rather than
+	// buffer unbounded (an mx RSS/swap risk once inject buffers every INT response) — commit what we
+	// have UN-encoded and stream the prefix + every later write straight through, byte-exact. finish()
+	// then no-ops (w.stream). This is the canonical CollectMax over-cap behavior, not a new cap.
+	if err := w.collector().Add(data); err == nil {
+		return len(data), nil
+	}
+	w.stream = true
+	w.Header().Set("X-Boom-Reason", boomproxy.ReasonOverCap)
+	status := w.statusCode
+	if status == 0 {
+		status = http.StatusOK
+	}
+	w.ResponseWriter.WriteHeader(status)
+	if p := w.col.Prefix(); len(p) > 0 {
+		if _, err := w.ResponseWriter.Write(p); err != nil {
+			return 0, err
+		}
+	}
+	return w.ResponseWriter.Write(data)
+}
+
+// collector lazily builds the bounded body collector. The cap is the shared web-text CollectMax (the
+// ENCODE collection ceiling) for the encode path; the inject DECODE path must hold the whole frame to
+// decode it, so it uses the decode hard cap instead. Never unbounded.
+func (w *responseWriter) collector() *boomproxy.Collector {
+	if w.col == nil {
+		capBytes := boomproxy.DefaultWebTextConfig().CollectMax
+		if w.decoding {
+			capBytes = decodeBudgetHardCap
+		}
+		w.col = boomproxy.NewCollector(capBytes, -1)
+	}
+	return w.col
 }
 
 // accountFromHeaders records the per-interface savings of a backend-emitted BOOM response using
@@ -457,7 +539,7 @@ func (w *responseWriter) finish() {
 	if w.statusCode == 0 {
 		w.statusCode = http.StatusOK
 	}
-	body := w.buf.Bytes()
+	body := w.collector().Prefix()
 	origSize := len(body)
 
 	// Buffered BOOM body bound for a non-boom client (rare — see WriteHeader): account from the
@@ -466,45 +548,33 @@ func (w *responseWriter) finish() {
 	// readable content. If this pure-Go build cannot decode the body (native codec), forward the
 	// BOOM body unchanged as a last resort.
 	if isBoomResponse(w.contentEncoding, w.contentType) || boom.IsValidBoom(body) {
-		w.accountFromHeaders(w.Header())
-		if decoded, ct, ok := decodeBoomBody(w.Header(), body); ok {
-			if !w.accounted {
-				// No size headers to account from — use the decoded size as the counterfactual.
-				dct := ct
-				if dct == "" {
-					dct = w.contentType
-				}
-				boomcodec.AddHTTPSavingsFor(w.iface, len(decoded), origSize, true, dct)
-				w.accounted = true
-			}
-			h := w.Header()
-			h.Del("Content-Encoding")
-			stripBoomStatHeaders(h)
-			if ct != "" {
-				h.Set("Content-Type", ct)
-			}
-			h.Set("Content-Length", strconv.Itoa(len(decoded)))
-			w.ResponseWriter.WriteHeader(w.statusCode)
-			_, _ = w.ResponseWriter.Write(decoded)
-			return
-		}
-		// Cannot decode — forward the BOOM body as-is (best effort).
-		w.passthrough(body)
+		w.decodeBuffered(body, origSize)
 		return
 	}
 
-	// Body is NOT BOOM and the client accepts BOOM: try to BOOM-encode it (the only reason we
-	// buffered). Not eligible — pass through byte-for-byte.
-	if origSize < w.m.minLength || !w.isCompressibleType() {
+	// Body is NOT BOOM and the client accepts BOOM: encode via the shared strategy server
+	// (content-type -> native format dispatch, fail-open). srv.Encode applies the Content-Type
+	// allowlist, MinLength (including the JSON-micro-window floor) and the size checks internally; a
+	// nil Encoded (Result.Reason set) means "send the original", honoured as a byte-for-byte
+	// passthrough. This REPLACES the old pure-Go boom.Encode / boom.TextEncode subset.
+	srv := w.m.srv
+	if srv == nil { // defensive: strategy server init failed in New()
 		w.passthrough(body)
 		return
 	}
-
-	encoded, err := w.encode(body)
-	if err != nil || len(encoded) == 0 || len(encoded) >= origSize {
-		// Encode failed or did not help — pass through.
+	web := srv.Encode(boomproxy.ResponseMeta{
+		ContentType:  w.contentType,
+		ETag:         w.Header().Get("ETag"),
+		LastModified: w.Header().Get("Last-Modified"),
+	}, body)
+	encoded := web.Encoded
+	if !web.OK() || len(encoded) == 0 || len(encoded) >= origSize {
+		// Not eligible / did not help / fail-open: send the original byte-for-byte.
 		w.passthrough(body)
 		return
+	}
+	for k, v := range srv.DebugHeaders(web) {
+		w.Header().Set(k, v)
 	}
 
 	// Fold the real byte delta into the shared savings counters, attributed to this interface and
@@ -520,10 +590,67 @@ func (w *responseWriter) finish() {
 	h.Set("X-Boom-Quality", strconv.Itoa(w.m.quality))
 	h.Set("X-Boom-Original-Size", strconv.Itoa(origSize))
 	h.Set("X-Boom-Compressed-Size", strconv.Itoa(len(encoded)))
+	if web.Mode != "" {
+		h.Set("X-Boom-Mode", web.Mode)
+	}
 	h.Set("Content-Length", strconv.Itoa(len(encoded)))
 
 	w.ResponseWriter.WriteHeader(w.statusCode)
 	_, _ = w.ResponseWriter.Write(encoded)
+}
+
+// decodeBuffered turns a buffered backend BOOM body back into its original bytes for a client that
+// did not advertise boom (the inject path), accounting the per-interface savings. It fails OPEN on
+// every adverse case — not boom, unsupported flag, decode error, over-budget output, or a panic —
+// by forwarding the ORIGINAL frame unchanged, so one bad response never 5xxs or crashes the proxy.
+// The output is bounded against the INPUT (decodeBudget), never a length the frame declares.
+func (w *responseWriter) decodeBuffered(body []byte, origSize int) {
+	defer func() {
+		if p := recover(); p != nil {
+			log.Error().Interface("panic", p).Int("bytes", len(body)).
+				Msg("boomhttp: recovered panic decoding upstream frame; passthrough")
+			w.passthrough(body)
+		}
+	}()
+
+	// Account the backend-emitted savings from its own X-Boom-* size headers first (works even when
+	// we cannot decode, and is idempotent).
+	w.accountFromHeaders(w.Header())
+
+	budget := decodeBudget(len(body))
+	decoded, ct, ok := decodeBoomBody(w.Header(), body)
+	if !ok {
+		// Not boom, unsupported flag, or decode error — leave the bytes untouched.
+		w.passthrough(body)
+		return
+	}
+	// Defense in depth for formats whose output size the wire does not declare up front (value
+	// trees): a decoded body larger than the input-tied budget is NOT emitted.
+	if int64(len(decoded)) > budget {
+		log.Debug().Int("decoded", len(decoded)).Int64("budget", budget).Int("in", len(body)).
+			Msg("boomhttp: decoded body exceeds input-tied budget; passthrough")
+		w.passthrough(body)
+		return
+	}
+
+	if !w.accounted {
+		// No size headers to account from — use the decoded size as the counterfactual.
+		dct := ct
+		if dct == "" {
+			dct = w.contentType
+		}
+		boomcodec.AddHTTPSavingsFor(w.iface, len(decoded), origSize, true, dct)
+		w.accounted = true
+	}
+	h := w.Header()
+	h.Del("Content-Encoding")
+	stripBoomStatHeaders(h)
+	if ct != "" {
+		h.Set("Content-Type", ct)
+	}
+	h.Set("Content-Length", strconv.Itoa(len(decoded)))
+	w.ResponseWriter.WriteHeader(w.statusCode)
+	_, _ = w.ResponseWriter.Write(decoded)
 }
 
 // passthrough writes the original body unmodified.
@@ -570,30 +697,6 @@ func stripBoomStatHeaders(h http.Header) {
 	} {
 		h.Del(k)
 	}
-}
-
-// encode BOOM-encodes an eligible body using only pure-Go paths: a JSON body is parsed and
-// object-encoded (boom.Encode), any other text is rANS text-encoded (boom.TextEncode).
-func (w *responseWriter) encode(body []byte) ([]byte, error) {
-	ct := strings.ToLower(w.contentType)
-	if strings.Contains(ct, "json") {
-		var parsed any
-		if json.Unmarshal(body, &parsed) == nil {
-			return boom.Encode(parsed)
-		}
-		// Malformed JSON — fall through to the text path.
-	}
-	return boom.TextEncode(string(body), w.m.quality)
-}
-
-func (w *responseWriter) isCompressibleType() bool {
-	ct := strings.ToLower(w.contentType)
-	for _, t := range w.m.types {
-		if strings.Contains(ct, strings.ToLower(t)) {
-			return true
-		}
-	}
-	return false
 }
 
 // Flush implements http.Flusher so the chain can flush through to the real writer.
