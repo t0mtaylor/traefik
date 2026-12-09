@@ -23,13 +23,22 @@ RESULT="build/.build-native-3720.result"; : > "$RESULT"
 log(){ echo "$@" | tee -a "$RESULT"; }
 log "===== BUILD-NATIVE START $(date -u) host=$(hostname) tag=$TAG sha=$SHA ====="
 
-# --- bounded-host preflight: ABORT if mx01 is under memory/swap pressure (mx RSS/swap history) ---
+# --- bounded-host preflight (boom_build's TREND-based gate, 2026-12-09) ---
+# mx managers carry a benign ~3GB valkey/ollama/vmstorage/memcached cold-swap BASELINE, so an absolute
+# "swap>1GB -> ABORT" false-aborts a buildable host. The real signals are MemAvailable + swap TREND +
+# D-procs + disk, not the static swap figure. One-shot, NO retry loop (mx swap ~never drops <1GB).
+swap_used(){ awk '/SwapTotal/{st=$2}/SwapFree/{sf=$2}END{print int((st-sf)/1024)}' /proc/meminfo; }
 AVAIL_MB=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
-SWAP_USED_MB=$(free -m | awk '/Swap:/{print $3}')
-LOAD1=$(awk '{print $1}' /proc/loadavg)
-log "preflight: MemAvailable=${AVAIL_MB}MB SwapUsed=${SWAP_USED_MB}MB load1=${LOAD1}"
-if [ "${AVAIL_MB:-0}" -lt 3072 ];     then log "ABORT: MemAvailable <3GB — not safe to build here"; exit 2; fi
-if [ "${SWAP_USED_MB:-0}" -gt 1024 ]; then log "ABORT: >1GB swap in use — host under pressure"; exit 2; fi
+DPROCS=$(ps -eo stat= | grep -c '^D')
+DISK_FREE_GB=$(df -BG --output=avail / | awk 'NR==2{gsub(/G/,"");print $1}')
+if [ "${AVAIL_MB:-0}" -lt 3072 ];  then log "ABORT: MemAvailable ${AVAIL_MB}MB <3GB (OOM risk)"; exit 2; fi
+if [ "${DISK_FREE_GB:-0}" -lt 8 ]; then log "ABORT: / free ${DISK_FREE_GB}GB <8GB (build needs headroom)"; exit 2; fi
+SWAP0=$(swap_used); sleep 30; SWAP1=$(swap_used); DELTA=$(( SWAP1 - SWAP0 ))
+log "preflight: MemAvailable=${AVAIL_MB}MB SwapUsed ${SWAP0}->${SWAP1}MB (d${DELTA}MB/30s) Dprocs=${DPROCS} diskfree=${DISK_FREE_GB}GB load=$(awk '{print $1}' /proc/loadavg) host=$(hostname)"
+if [ "$DELTA" -gt 200 ];     then log "ABORT: swap climbing +${DELTA}MB/30s — active pressure"; exit 2; fi
+if [ "${DPROCS:-0}" -gt 3 ]; then log "ABORT: ${DPROCS} procs in D (IO stall)"; exit 2; fi
+if [ "${SWAP0:-0}" -gt 6144 ] && [ "${AVAIL_MB:-0}" -lt 4096 ]; then log "ABORT: swap ${SWAP0}MB high + MemAvailable ${AVAIL_MB}MB marginal"; exit 2; fi
+log "preflight OK: baseline-high-but-stable swap acceptable with nice/ionice"
 
 # --- the committed prebuilt .so must be ABSENT so stage-2's fresh compile from vendored source is
 #     authoritative (belt-and-braces: it is also gitignored + not tracked) ---
