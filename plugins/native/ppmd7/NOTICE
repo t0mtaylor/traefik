@@ -1,0 +1,42 @@
+Vendored PPMd var.H (Ppmd7) codec
+=================================
+
+This directory contains the PPMd variant H (Ppmd7) range-coder model from the
+7-Zip LZMA SDK, used by BOOM to DECODE AND ENCODE method 0x02 of the Text-PPMd
+wire format (BOOM flag 0x1B). Both the decoder and the encoder translation units
+are vendored; the C encoder's output is byte-identical to the JS reference
+(src/ppmd7.ts) and to pyppmd for the same (order, memCode).
+
+Files vendored VERBATIM (public domain):
+  Ppmd7.h      -- 2017-04-03 : Igor Pavlov : Public domain
+  Ppmd7.c      -- 2017-04-03 : Igor Pavlov : Public domain
+  Ppmd7Dec.c   -- 2017-04-03 : Igor Pavlov : Public domain
+  Ppmd7Enc.c   -- 2017-04-03 : Igor Pavlov : Public domain
+    These are based on PPMd var.H (2001) by Dmitry Shkarin (public domain) and
+    the 7z range coder. Obtained from the 7-Zip LZMA SDK as redistributed in the
+    pyppmd source distribution (pyppmd 1.3.1, src/lib/ppmd/); the pyppmd
+    PACKAGING is LGPL-2.1, but these three files carry their own upstream
+    "Public domain" notices and are vendored under that public-domain grant,
+    not under LGPL. SHA-256 of the vendored copies is recorded in README.md.
+    (Same provenance as the Ppmd8 var.I files in ../ppmd8/.)
+
+Files REUSED from ../ppmd8/ (original minimal rewrites written FOR BOOM, not
+copied from any LGPL source):
+  Ppmd.h       -- PPMD common code (byte-identical to the SDK's public-domain
+                  Ppmd.h; shared by both var.H and var.I).
+  Arch.h       -- fixed-width integer typedefs (replaces the SDK CpuArch.h/
+                  7zTypes.h integer section).
+  Interface.h  -- IByteIn / IByteOut / IAlloc interfaces (replaces the SDK
+                  7zTypes.h stream/alloc section).
+
+Files written FOR BOOM (not copied from any LZMA SDK source):
+  boom_ppmd7.c -- the decode driver: BOOM pulls the Ppmd7 model through an
+                  IByteIn and decodes exactly the frame-declared number of
+                  symbols (var.H has no EndMarker), charging the input-tied
+                  amplification budget. See boom_ppmd7.h.
+  boom_ppmd7.h -- the driver's public interface.
+
+Build note: BOOM never defines PPMD_32BIT, so the model always stores arena
+offsets (UInt32) rather than raw pointers. The PPMD_32BIT switch changes only
+the in-memory model representation, never the compressed bitstream, so a frame
+produced by any Ppmd7 build decodes identically here.

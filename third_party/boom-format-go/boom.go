@@ -70,6 +70,9 @@ const (
 
 	// Column-major table - all values of each column together for better compression
 	TypeColumnar byte = 0x73
+	// TypeNestedTable / TypeNestedObject: TABLE column types (an item-count array / a schema-typed object)
+	TypeNestedTable  byte = 0x71
+	TypeNestedObject byte = 0x72
 	// RLE (Run-Length Encoding) for constant columns - value stored once instead of N times
 	TypeRLEConst byte = 0x74
 
@@ -80,6 +83,9 @@ const (
 	TypePackedFloat32 byte = 0x83
 	TypePackedFloat64 byte = 0x84
 	TypePackedBool    byte = 0x85
+	// TypePackedUint8 holds integers 0..255, 1 B/elem (ffi 12800). The encoder tries it after
+	// int8, so it fires only when every value is 0..255 and some value is 128..255.
+	TypePackedUint8 byte = 0x86
 )
 
 // BOOM header flag constants (byte 5 of the 6-byte header)
@@ -164,6 +170,11 @@ type Encoder struct {
 	// keyScratch holds one reusable key slice per nesting level, used to sort
 	// the keys of a plain map without allocating on every object.
 	keyScratch [][]string
+	// noTabular is set by Encode when a TABLE/COLUMNAR frame would exceed the decoder output
+	// budget: the value is then re-encoded with every uniform object array as a plain ARRAY.
+	noTabular bool
+	// emittedTabular is set when the current encode emitted a TABLE/COLUMNAR (cost-checked).
+	emittedTabular bool
 }
 
 // NewEncoder creates a new encoder with default options
@@ -183,7 +194,117 @@ func NewEncoderWithOptions(opts Options) *Encoder {
 // Encode encodes a value to BOOM binary format
 // Performance: Returns buffer slice directly (no copy). Caller must copy if needed
 // beyond the next Encode call.
+//
+// Keeps decode(encode(x)) total under the decoder output budget (src/binary-object-limits.json):
+// a value over BoHardCap elements is refused; every TABLE/COLUMNAR frame, and every frame over
+// BoRefSafeFrame bytes, whose worst-case decode cost (boDecodeCost: elements + ceil(bytes/8) per
+// string occurrence, value or key) exceeds min(BoHardCap, BoBudgetK x frame bytes) is re-encoded
+// with no TABLE/COLUMNAR, no interning and no shared dictionary (decoder charge = elements).
 func (e *Encoder) Encode(v interface{}) ([]byte, error) {
+	e.noTabular = false
+	e.emittedTabular = false
+	out, err := e.encodeOnce(v)
+	if err != nil {
+		return nil, err
+	}
+	if !e.emittedTabular && len(out) <= BoRefSafeFrame {
+		return out, nil
+	}
+	elements := boElementCount(v)
+	if elements > BoHardCap {
+		return nil, fmt.Errorf("boom: Binary Object: %d elements exceed the decoder hard cap %d (src/binary-object-limits.json)", elements, BoHardCap)
+	}
+	if boDecodeCost(v) <= boBudgetFor(len(out)) {
+		return out, nil
+	}
+	saved := e.opts
+	e.noTabular, e.opts.EnableIntern, e.opts.UseBuiltInDictionary = true, false, false
+	again, err := e.encodeOnce(v)
+	e.noTabular, e.opts = false, saved
+	if err != nil {
+		return nil, err
+	}
+	if elements > boBudgetFor(len(again)) {
+		return nil, fmt.Errorf("boom: Binary Object: %d elements exceed %d x %d frame bytes even as a plain frame", elements, BoBudgetK, len(again))
+	}
+	return again, nil
+}
+
+// BoRefSafeFrame: without TABLE/COLUMNAR, a frame of L bytes cannot make a decoder charge more
+// than 8L (bit-packed bools) plus L/2 two-byte REFs x ceil(L/8) units each; for L <= 16,000 that is
+// <= 16.14 M, under BoHardCap and BoBudgetK x L - so such a frame needs no cost walk.
+const BoRefSafeFrame = 16000
+
+// boElementCount is the number of elements a decoder charges for v (array elements + object
+// entries, recursively).
+func boElementCount(v interface{}) uint64 { return boCost(v, false) }
+
+// boDecodeCost is an upper bound on what a decoder charges for v, whatever the encoder chose:
+// every element, plus ceil(bytes / 8) for every string occurrence - value OR key - and every
+// binary (each may become a REF / DICT_REF, an RLE_CONST constant or a per-row TABLE key).
+func boDecodeCost(v interface{}) uint64 { return boCost(v, true) }
+
+func boKeyUnits(k string, bytes bool) uint64 {
+	if !bytes {
+		return 0
+	}
+	return (uint64(len(k)) + 7) / 8
+}
+
+func boCost(v interface{}, bytes bool) uint64 {
+	switch t := v.(type) {
+	case string:
+		if bytes {
+			return (uint64(len(t)) + 7) / 8
+		}
+	case []byte:
+		if bytes {
+			return (uint64(len(t)) + 7) / 8
+		}
+	case []interface{}:
+		n := uint64(len(t))
+		for _, x := range t {
+			n += boCost(x, bytes)
+		}
+		return n
+	case map[string]interface{}:
+		var n uint64
+		for k, x := range t {
+			n += 1 + boKeyUnits(k, bytes) + boCost(x, bytes)
+		}
+		return n
+	case *Object:
+		if t == nil {
+			return 0
+		}
+		var n uint64
+		for i := 0; i < t.Len(); i++ {
+			k, x := t.At(i)
+			n += 1 + boKeyUnits(k, bytes) + boCost(x, bytes)
+		}
+		return n
+	case Object:
+		return boCost(&t, bytes)
+	case []KeyValue:
+		var n uint64
+		for _, kv := range t {
+			n += 1 + boKeyUnits(kv.Key, bytes) + boCost(kv.Value, bytes)
+		}
+		return n
+	}
+	return 0
+}
+
+// isContainer reports whether v encodes as an ARRAY/OBJECT (never a legal RLE_CONST constant).
+func isContainer(v interface{}) bool {
+	switch v.(type) {
+	case []interface{}, map[string]interface{}, *Object, Object, []KeyValue:
+		return true
+	}
+	return false
+}
+
+func (e *Encoder) encodeOnce(v interface{}) ([]byte, error) {
 	e.buf = e.buf[:0]
 	e.stringTable = make(map[string]int)
 	e.stringCount = 0
@@ -369,8 +490,8 @@ func (e *Encoder) encodeArray(arr []interface{}) error {
 		return ErrMaxDepthReached
 	}
 
-	// Try tabular encoding for uniform object arrays (2+ elements)
-	if len(arr) >= 2 {
+	// Try tabular encoding for uniform object arrays (2+ elements; not on the output-budget re-encode)
+	if len(arr) >= 2 && !e.noTabular {
 		if keys := e.isUniformObjectArray(arr); keys != nil {
 			// Use COLUMNAR encoding when ForCompression is enabled, otherwise use TABLE
 			if e.opts.ForCompression {
@@ -431,13 +552,19 @@ func (e *Encoder) isUniformObjectArray(arr []interface{}) []string {
 
 	keys := first.orderedKeys()
 
+	// Every row must have the same keys IN THE SAME ORDER. TABLE / COLUMNAR store ONE key
+	// order and decode every row with it, so a row with the same key SET in a different
+	// document order (e.g. {sig,keyid} then {keyid,sig}) came back reordered - a silent
+	// round-trip change, found on 49 real npm api-json files (2026-11-16). orderedKeys() is
+	// document order for an Object and sorted for a plain map (which has none to lose), so an
+	// element-wise compare is exact for both.
 	for i := 1; i < len(arr); i++ {
 		obj, ok := asObjRef(arr[i])
 		if !ok || obj.len() != first.len() {
 			return nil
 		}
-		for _, k := range keys {
-			if !obj.has(k) {
+		for j, k := range obj.orderedKeys() {
+			if k != keys[j] {
 				return nil
 			}
 		}
@@ -448,6 +575,7 @@ func (e *Encoder) isUniformObjectArray(arr []interface{}) []string {
 
 // encodeTable encodes an array of uniform objects in columnar TABLE format
 func (e *Encoder) encodeTable(arr []interface{}, keys []string) error {
+	e.emittedTabular = true
 	e.buf = append(e.buf, TypeTable)
 	e.encodeVarint(uint64(len(arr)))  // Row count
 	e.encodeVarint(uint64(len(keys))) // Column count
@@ -516,6 +644,7 @@ type columnInfo struct {
 // encodeColumnar encodes an array of uniform objects in column-major COLUMNAR format
 // This format stores all values of each column together for better compression
 func (e *Encoder) encodeColumnar(arr []interface{}, keys []string) error {
+	e.emittedTabular = true
 	e.buf = append(e.buf, TypeColumnar)
 	e.encodeVarint(uint64(len(arr)))  // Row count
 	e.encodeVarint(uint64(len(keys))) // Column count
@@ -618,7 +747,9 @@ func (e *Encoder) analyzeColumnForColumnar(arr []interface{}, key string) column
 	// Get first value for constant check
 	firstObj, _ := asObjRef(arr[0])
 	firstVal := firstObj.get(key)
-	isConstant := len(arr) > 1 // Only use RLE if more than 1 row
+	// Only use RLE if more than 1 row, and only for a SCALAR constant: decoders refuse a container
+	// constant (it would be copied into every row - output amplification).
+	isConstant := len(arr) > 1 && !isContainer(firstVal)
 
 	allBool := true
 	allInt8 := true
@@ -912,7 +1043,7 @@ func (e *Encoder) tryPackedArray(arr []interface{}) []byte {
 	}
 
 	// Check for all integers
-	allInt8, allInt16, allInt32 := true, true, true
+	allInt8, allUint8, allInt16, allInt32 := true, true, true, true
 	allFloat64 := true
 	// float32-exact tracking: lets f32-origin payloads (embeddings, sensor
 	// data, GL buffers) pack at 4 B/elem losslessly instead of 8 B/elem.
@@ -926,6 +1057,9 @@ func (e *Encoder) tryPackedArray(arr []interface{}) []byte {
 			if n < -128 || n > 127 {
 				allInt8 = false
 			}
+			if n < 0 || n > 255 {
+				allUint8 = false
+			}
 			if n < -32768 || n > 32767 {
 				allInt16 = false
 			}
@@ -937,6 +1071,9 @@ func (e *Encoder) tryPackedArray(arr []interface{}) []byte {
 			if n < -128 || n > 127 {
 				allInt8 = false
 			}
+			if n < 0 || n > 255 {
+				allUint8 = false
+			}
 			if n < -32768 || n > 32767 {
 				allInt16 = false
 			}
@@ -945,7 +1082,7 @@ func (e *Encoder) tryPackedArray(arr []interface{}) []byte {
 			}
 			allFloat64 = false
 		case float64:
-			allInt8, allInt16, allInt32 = false, false, false
+			allInt8, allUint8, allInt16, allInt32 = false, false, false, false
 			if float64(float32(n)) != n {
 				allFloat32 = false
 			}
@@ -957,6 +1094,24 @@ func (e *Encoder) tryPackedArray(arr []interface{}) []byte {
 	if allInt8 {
 		buf := make([]byte, 0, 2+len(arr))
 		buf = append(buf, TypePackedInt8)
+		buf = appendVarint(buf, uint64(len(arr)))
+		for _, v := range arr {
+			var n int64
+			switch val := v.(type) {
+			case int:
+				n = int64(val)
+			case int64:
+				n = val
+			}
+			buf = append(buf, byte(n))
+		}
+		return buf
+	}
+
+	if allUint8 {
+		// PACKED_UINT8: int8 was tried first, so some value is 128..255
+		buf := make([]byte, 0, 2+len(arr))
+		buf = append(buf, TypePackedUint8)
 		buf = appendVarint(buf, uint64(len(arr)))
 		for _, v := range arr {
 			var n int64
@@ -1124,6 +1279,138 @@ type Decoder struct {
 	pos         int
 	stringTable []string
 	depth       int
+	// budgetLeft is the output budget left for this decode (see BoBudgetK): one running total
+	// per Decode call.
+	budgetLeft uint64
+}
+
+// Binary Object decoder OUTPUT BUDGET (single source of truth: src/binary-object-limits.json,
+// checked by scripts/check-bo-limits.mjs). Every materialised element - array element, object
+// entry, packed element, table/columnar row and cell (RLE_CONST cells included) - is charged
+// BEFORE it is allocated, against ONE running total per decode of
+// min(BoHardCap, BoBudgetK x frame bytes).
+const (
+	BoBudgetK uint64 = 4096
+	BoHardCap uint64 = 16777216
+)
+
+// boBudgetFor is min(BoHardCap, BoBudgetK x frameBytes), overflow-safe.
+func boBudgetFor(frameBytes int) uint64 {
+	n := uint64(frameBytes)
+	if n > BoHardCap/BoBudgetK {
+		return BoHardCap
+	}
+	return n * BoBudgetK
+}
+
+// ErrOutputBudget is wrapped by every output-budget refusal (errors.Is).
+var ErrOutputBudget = errors.New("boom: Binary Object output budget exceeded")
+
+// charge charges n materialised elements against the output budget, BEFORE they are allocated.
+func (d *Decoder) charge(n uint64, what string) error {
+	if n > d.budgetLeft {
+		return fmt.Errorf("%w: %s declares %d element(s), %d left of min(%d, %d x frame bytes)", ErrOutputBudget, what, n, d.budgetLeft, BoHardCap, BoBudgetK)
+	}
+	d.budgetLeft -= n
+	return nil
+}
+
+// chargeTable charges a TABLE/COLUMNAR's rows + cells, rows x (cols + 1), overflow-safely. A
+// table with 0 columns and rows > 0 is refused (no encoder emits it; it costs 0 bytes per row).
+func (d *Decoder) chargeTable(rows, cols uint64, what string) error {
+	if cols == 0 && rows > 0 {
+		return fmt.Errorf("%w: %s: %d row(s) with 0 columns (no encoder emits this; refused)", ErrOutputBudget, what, rows)
+	}
+	if rows > d.budgetLeft/(cols+1) {
+		return fmt.Errorf("%w: %s %d row(s) x (%d + 1), %d left of min(%d, %d x frame bytes)", ErrOutputBudget, what, rows, cols, d.budgetLeft, BoHardCap, BoBudgetK)
+	}
+	d.budgetLeft -= rows * (cols + 1)
+	return nil
+}
+
+// boDictBytes is the UTF-8 byte length of every shared-dictionary word (a DICT_REF is charged by it).
+var boDictBytes = func() []uint64 {
+	out := make([]uint64, len(BoomDictionaryV1))
+	for i, w := range BoomDictionaryV1 {
+		out[i] = uint64(len(w))
+	}
+	return out
+}()
+
+// resolveRef resolves a REF: an out-of-range index is refused by name (compared as uint64 - an
+// int(idx) conversion made idx >= 2^63 negative, passed the check and PANICKED on the index), and
+// the materialised string is charged ceil(bytes / 8) units, even though Go shares the bytes.
+func (d *Decoder) resolveRef() (string, error) {
+	idx, err := d.decodeVarint()
+	if err != nil {
+		return "", err
+	}
+	if idx >= uint64(len(d.stringTable)) {
+		return "", fmt.Errorf("%w %d (table holds %d)", ErrInvalidRef, idx, len(d.stringTable))
+	}
+	s := d.stringTable[idx]
+	if err := d.chargeBytes(uint64(len(s)), "REF"); err != nil {
+		return "", err
+	}
+	return s, nil
+}
+
+// resolveDictRef resolves a DICT_REF (refused out of range, charged by the word's bytes).
+func (d *Decoder) resolveDictRef() (string, error) {
+	idx, err := d.decodeVarint()
+	if err != nil {
+		return "", err
+	}
+	if idx >= uint64(len(BoomDictionaryV1)) {
+		return "", fmt.Errorf("%w %d (dictionary holds %d)", ErrInvalidDictRef, idx, len(BoomDictionaryV1))
+	}
+	if err := d.chargeBytes(boDictBytes[idx], "DICT_REF"); err != nil {
+		return "", err
+	}
+	return BoomDictionaryV1[idx], nil
+}
+
+// chargeBytes: a string materialised again from REF / DICT_REF costs ceil(bytes / 8) units.
+func (d *Decoder) chargeBytes(nbytes uint64, what string) error {
+	units := (nbytes + 7) / 8
+	if units > d.budgetLeft {
+		return fmt.Errorf("%w: %s to a %d-byte string costs %d unit(s), %d left", ErrOutputBudget, what, nbytes, units, d.budgetLeft)
+	}
+	d.budgetLeft -= units
+	return nil
+}
+
+// chargeRowKeys: every TABLE/COLUMNAR row owns a copy of every column key, so once the keys are
+// parsed and BEFORE any row is built, rows x sum ceil(keyBytes / 8) is charged overflow-safely.
+func (d *Decoder) chargeRowKeys(rows uint64, keys []string, what string) error {
+	var units uint64
+	for _, k := range keys {
+		units += (uint64(len(k)) + 7) / 8 // keys are bounded by the frame: no overflow
+	}
+	if units == 0 || rows == 0 {
+		return nil
+	}
+	if rows > d.budgetLeft/units {
+		return fmt.Errorf("%w: %s %d row(s) x %d unit(s) of key bytes, %d left", ErrOutputBudget, what, rows, units, d.budgetLeft)
+	}
+	d.budgetLeft -= rows * units
+	return nil
+}
+
+// chargeRLEConst: RLE_CONST copies one constant into every row. A CONTAINER constant is accepted
+// (the Go, Python, Rust and Java encoders emitted them before 2026-11-21), but every copy is
+// charged: rows x boDecodeCost(constant) - its elements + ceil(bytes / 8) per string / binary / key;
+// a string or binary constant is ceil(bytes / 8) - overflow-safely, BEFORE the copy loop.
+func (d *Decoder) chargeRLEConst(rows uint64, v interface{}) error {
+	units := boDecodeCost(v)
+	if units == 0 || rows == 0 {
+		return nil
+	}
+	if rows > d.budgetLeft/units {
+		return fmt.Errorf("%w: COLUMNAR RLE_CONST %d row(s) x %d unit(s) per copy of the constant, %d left", ErrOutputBudget, rows, units, d.budgetLeft)
+	}
+	d.budgetLeft -= rows * units
+	return nil
 }
 
 // NewDecoder creates a new decoder with default options
@@ -1160,6 +1447,8 @@ func FlagDescription(flag byte) string {
 		return "JS Binary (deprecated)"
 	case 0x16:
 		return "JSON LZ Turbo"
+	case 0x1B:
+		return "PPMd Text"
 	case 0x25:
 		return "Quantum JSON"
 	case 0x26:
@@ -1265,6 +1554,7 @@ func (d *Decoder) Decode(data []byte) (interface{}, error) {
 		d.stringTable = d.stringTable[:0]
 	}
 	d.depth = 0
+	d.budgetLeft = boBudgetFor(len(data))
 
 	return d.decodeValue()
 }
@@ -1502,36 +1792,43 @@ func (d *Decoder) decodeValue() (interface{}, error) {
 	case TypeObject:
 		return d.decodeObject()
 
-	case TypeTable:
-		return d.decodeTable()
-
-	case TypeColumnar:
-		return d.decodeColumnar()
+	case TypeTable, TypeColumnar:
+		// a TABLE / COLUMNAR is a nesting level like ARRAY / OBJECT: its cells recurse through
+		// decodeValue, so TABLE -> cell -> TABLE used to bypass MaxDepth (stack exhaustion)
+		d.depth++
+		if d.depth > d.opts.MaxDepth {
+			return nil, ErrMaxDepthReached
+		}
+		var v interface{}
+		var err error
+		if typ == TypeTable {
+			v, err = d.decodeTable()
+		} else {
+			v, err = d.decodeColumnar()
+		}
+		d.depth--
+		return v, err
 
 	case TypeRef:
-		idx, err := d.decodeVarint()
+		rs, err := d.resolveRef()
 		if err != nil {
 			return nil, err
 		}
-		if int(idx) >= len(d.stringTable) {
-			return nil, ErrInvalidRef
-		}
-		return d.stringTable[idx], nil
+		return rs, nil
 
 	case TypeDictRef:
-		idx, err := d.decodeVarint()
+		rs, err := d.resolveDictRef()
 		if err != nil {
 			return nil, err
 		}
-		if int(idx) >= len(BoomDictionaryV1) {
-			return nil, ErrInvalidDictRef
-		}
-		return BoomDictionaryV1[idx], nil
+		return rs, nil
 
 	case TypePackedBool:
 		return d.decodePackedBool()
 	case TypePackedInt8:
 		return d.decodePackedInt8()
+	case TypePackedUint8:
+		return d.decodePackedUint8()
 	case TypePackedInt16:
 		return d.decodePackedInt16()
 	case TypePackedInt32:
@@ -1557,6 +1854,9 @@ func (d *Decoder) decodeVarint() (uint64, error) {
 		b := d.buf[d.pos]
 		d.pos++
 
+		if shift >= 64 {
+			return 0, fmt.Errorf("%w: varint longer than 10 bytes", ErrBufferTooShort)
+		}
 		result |= uint64(b&0x7F) << shift
 		if b < 0x80 {
 			break
@@ -1567,13 +1867,93 @@ func (d *Decoder) decodeVarint() (uint64, error) {
 	return result, nil
 }
 
+// remaining is the number of bytes left after pos.
+func (d *Decoder) remaining() uint64 {
+	if d.pos >= len(d.buf) {
+		return 0
+	}
+	return uint64(len(d.buf) - d.pos)
+}
+
+// packedBytes is the minimum size of count elements of width bytes (width 0 = bit-packed bool,
+// ceil(count/8)), saturating so a hostile count cannot wrap uint64.
+func packedBytes(count, width uint64) uint64 {
+	if width == 0 {
+		n := count / 8
+		if count%8 != 0 {
+			n++
+		}
+		return n
+	}
+	if count > math.MaxUint64/width {
+		return math.MaxUint64
+	}
+	return count * width
+}
+
+// readCount reads a declared element count and refuses it, BEFORE anything reads or allocates
+// from it, when count x width exceeds the bytes that remain (2026-11-17 security fix, port of
+// b97552e7). Comparing in uint64 also closes the int(count) wrap: int(2^62)*4 is negative, so the
+// old `d.pos+int(length)*4 > len(d.buf)` check PASSED and make() panicked. The returned count is
+// <= len(d.buf), so it fits in an int.
+func (d *Decoder) readCount(what string, width uint64) (int, error) {
+	count, err := d.decodeVarint()
+	if err != nil {
+		return 0, err
+	}
+	rem := d.remaining()
+	if packedBytes(count, width) > rem {
+		return 0, fmt.Errorf("%w: %s count %d exceeds the %d remaining byte(s)", ErrBufferTooShort, what, count, rem)
+	}
+	return int(count), nil
+}
+
+// chargeColumns charges a TABLE / COLUMNAR body's minimum size against the remaining bytes
+// before any row is allocated: a typed column is numRows fixed-width cells (columnar bool:
+// ceil/8), RLE_CONST (columnar only) one value, any other column >= 1 byte per row. A
+// necessary condition only, so no legitimate frame is refused. NOT bounded: a body with no
+// columns (or, columnar, only RLE_CONST ones) costs ~0 input bytes per row.
+func (d *Decoder) chargeColumns(what string, numRows uint64, colTypes []byte, columnar bool) (int, error) {
+	var need uint64
+	for _, t := range colTypes {
+		var b uint64
+		switch {
+		case columnar && t == TypeRLEConst:
+			b = 1
+		case columnar && t == TypePackedBool:
+			b = packedBytes(numRows, 0)
+		case t == TypePackedInt16:
+			b = packedBytes(numRows, 2)
+		case t == TypePackedInt32 || t == TypePackedFloat32:
+			b = packedBytes(numRows, 4)
+		case t == TypePackedFloat64:
+			b = packedBytes(numRows, 8)
+		default:
+			b = numRows
+		}
+		if need > math.MaxUint64-b {
+			need = math.MaxUint64
+		} else {
+			need += b
+		}
+	}
+	rem := d.remaining()
+	if need > rem {
+		return 0, fmt.Errorf("%w: %s declares %d row(s) needing >= %d byte(s), but only %d remain", ErrBufferTooShort, what, numRows, need, rem)
+	}
+	if numRows > uint64(math.MaxInt) {
+		return 0, fmt.Errorf("%w: %s row count %d exceeds int", ErrBufferTooShort, what, numRows)
+	}
+	return int(numRows), nil
+}
+
 func (d *Decoder) decodeString() (string, error) {
 	length, err := d.decodeVarint()
 	if err != nil {
 		return "", err
 	}
 
-	if d.pos+int(length) > len(d.buf) {
+	if length > d.remaining() {
 		return "", ErrBufferTooShort
 	}
 
@@ -1592,7 +1972,7 @@ func (d *Decoder) decodeBinary() ([]byte, error) {
 		return nil, err
 	}
 
-	if d.pos+int(length) > len(d.buf) {
+	if length > d.remaining() {
 		return nil, ErrBufferTooShort
 	}
 
@@ -1609,13 +1989,17 @@ func (d *Decoder) decodeArray() ([]interface{}, error) {
 		return nil, ErrMaxDepthReached
 	}
 
-	length, err := d.decodeVarint()
+	// every element takes at least one byte (its type marker)
+	length, err := d.readCount("ARRAY", 1)
 	if err != nil {
+		return nil, err
+	}
+	if err := d.charge(uint64(length), "ARRAY"); err != nil {
 		return nil, err
 	}
 
 	arr := make([]interface{}, 0, length)
-	for i := uint64(0); i < length; i++ {
+	for i := 0; i < length; i++ {
 		val, err := d.decodeValue()
 		if err != nil {
 			return nil, err
@@ -1637,6 +2021,10 @@ func (d *Decoder) decodeObject() (interface{}, error) {
 	if err != nil {
 		return nil, err
 	}
+	// charged as uint64 BEFORE any int conversion: an over-budget count is refused, never truncated
+	if err := d.charge(length, "OBJECT"); err != nil {
+		return nil, err
+	}
 
 	obj := newObjBuilder(d.opts.OrderedObjects, int(length))
 	for i := uint64(0); i < length; i++ {
@@ -1656,23 +2044,17 @@ func (d *Decoder) decodeObject() (interface{}, error) {
 			}
 			key = k
 		case TypeRef:
-			idx, err := d.decodeVarint()
+			rs, err := d.resolveRef()
 			if err != nil {
 				return nil, err
 			}
-			if int(idx) >= len(d.stringTable) {
-				return nil, ErrInvalidRef
-			}
-			key = d.stringTable[idx]
+			key = rs
 		case TypeDictRef:
-			idx, err := d.decodeVarint()
+			rs, err := d.resolveDictRef()
 			if err != nil {
 				return nil, err
 			}
-			if int(idx) >= len(BoomDictionaryV1) {
-				return nil, ErrInvalidDictRef
-			}
-			key = BoomDictionaryV1[idx]
+			key = rs
 		default:
 			return nil, fmt.Errorf("boom: invalid key type 0x%02x", keyType)
 		}
@@ -1696,19 +2078,23 @@ func (d *Decoder) decodeTable() (interface{}, error) {
 		return nil, err
 	}
 
-	// Read number of columns
-	numCols, err := d.decodeVarint()
+	// Read number of columns (every column name takes >= 1 byte)
+	numCols, err := d.readCount("TABLE column", 1)
 	if err != nil {
 		return nil, err
 	}
-
-	if numRows == 0 {
-		return []interface{}{}, nil
+	// rows + cells (RLE_CONST cells included) are charged BEFORE anything is built
+	if err := d.chargeTable(numRows, uint64(numCols), "TABLE"); err != nil {
+		return nil, err
 	}
+
+	// NO early return on 0 rows: the column names / types (and COLUMNAR's column data, e.g. an
+	// RLE_CONST value) are on the wire even then, and a TABLE/COLUMNAR inside a container must
+	// consume them or the next value is read from the middle of this one (eb0beba1).
 
 	// Read column names
 	colNames := make([]string, numCols)
-	for i := uint64(0); i < numCols; i++ {
+	for i := 0; i < numCols; i++ {
 		if d.pos >= len(d.buf) {
 			return nil, ErrBufferTooShort
 		}
@@ -1723,23 +2109,17 @@ func (d *Decoder) decodeTable() (interface{}, error) {
 			}
 			colNames[i] = name
 		case TypeRef:
-			idx, err := d.decodeVarint()
+			rs, err := d.resolveRef()
 			if err != nil {
 				return nil, err
 			}
-			if int(idx) >= len(d.stringTable) {
-				return nil, ErrInvalidRef
-			}
-			colNames[i] = d.stringTable[idx]
+			colNames[i] = rs
 		case TypeDictRef:
-			idx, err := d.decodeVarint()
+			rs, err := d.resolveDictRef()
 			if err != nil {
 				return nil, err
 			}
-			if int(idx) >= len(BoomDictionaryV1) {
-				return nil, ErrInvalidDictRef
-			}
-			colNames[i] = BoomDictionaryV1[idx]
+			colNames[i] = rs
 		default:
 			return nil, fmt.Errorf("boom: invalid column name type 0x%02x", keyType)
 		}
@@ -1747,66 +2127,60 @@ func (d *Decoder) decodeTable() (interface{}, error) {
 
 	// Read column type markers
 	colTypes := make([]byte, numCols)
-	if d.pos+int(numCols) > len(d.buf) {
+	if uint64(numCols) > d.remaining() {
 		return nil, ErrBufferTooShort
 	}
-	for i := uint64(0); i < numCols; i++ {
+	// a NESTED_OBJECT (0x72) column carries its schema right after its marker: a key count, the keys
+	// (STRING / REF / DICT_REF) and one type marker per key
+	nested := make([]boNestedSchema, numCols)
+	for i := 0; i < numCols; i++ {
+		if d.pos >= len(d.buf) {
+			return nil, ErrBufferTooShort
+		}
 		colTypes[i] = d.buf[d.pos]
 		d.pos++
+		if colTypes[i] == TypeNestedObject {
+			sch, err := d.readNestedSchema()
+			if err != nil {
+				return nil, err
+			}
+			nested[i] = sch
+		}
+	}
+
+	// every row will own a copy of every key (NESTED_OBJECT keys too): charged BEFORE any row is built
+	if err := d.chargeRowKeys(numRows, colNames, "TABLE keys"); err != nil {
+		return nil, err
+	}
+	for _, sch := range nested {
+		if err := d.chargeRowKeys(numRows, sch.keys, "NESTED_OBJECT keys"); err != nil {
+			return nil, err
+		}
+	}
+
+	// charged BEFORE rows are allocated from the declared row count
+	rowCount, err := d.chargeColumns("TABLE", numRows, colTypes, false)
+	if err != nil {
+		return nil, err
 	}
 
 	// Read values row by row
-	result := make([]interface{}, numRows)
-	for row := uint64(0); row < numRows; row++ {
-		obj := newObjBuilder(d.opts.OrderedObjects, int(numCols))
-		for col := uint64(0); col < numCols; col++ {
+	result := make([]interface{}, rowCount)
+	for row := 0; row < rowCount; row++ {
+		obj := newObjBuilder(d.opts.OrderedObjects, numCols)
+		for col := 0; col < numCols; col++ {
 			var val interface{}
+			var err error
 			switch colTypes[col] {
-			case TypePackedBool:
-				if d.pos >= len(d.buf) {
-					return nil, ErrBufferTooShort
-				}
-				val = d.buf[d.pos] != 0
-				d.pos++
-			case TypePackedInt8:
-				if d.pos >= len(d.buf) {
-					return nil, ErrBufferTooShort
-				}
-				val = int64(int8(d.buf[d.pos]))
-				d.pos++
-			case TypePackedInt16:
-				if d.pos+2 > len(d.buf) {
-					return nil, ErrBufferTooShort
-				}
-				v := int16(binary.LittleEndian.Uint16(d.buf[d.pos:]))
-				val = int64(v)
-				d.pos += 2
-			case TypePackedInt32:
-				if d.pos+4 > len(d.buf) {
-					return nil, ErrBufferTooShort
-				}
-				v := int32(binary.LittleEndian.Uint32(d.buf[d.pos:]))
-				val = int64(v)
-				d.pos += 4
-			case TypePackedFloat64:
-				if d.pos+8 > len(d.buf) {
-					return nil, ErrBufferTooShort
-				}
-				bits := binary.LittleEndian.Uint64(d.buf[d.pos:])
-				val = math.Float64frombits(bits)
-				d.pos += 8
-			case TypeString:
-				s, err := d.decodeStringValue()
-				if err != nil {
-					return nil, err
-				}
-				val = s
-			default: // TypeArray - mixed types
-				v, err := d.decodeValue()
-				if err != nil {
-					return nil, err
-				}
-				val = v
+			case TypeNestedObject:
+				val, err = d.decodeNestedObjectCell(nested[col])
+			case TypeNestedTable:
+				val, err = d.decodeNestedTableCell()
+			default:
+				val, err = d.decodeTableCell(colTypes[col])
+			}
+			if err != nil {
+				return nil, err
 			}
 			obj.set(colNames[col], val)
 		}
@@ -1814,6 +2188,145 @@ func (d *Decoder) decodeTable() (interface{}, error) {
 	}
 
 	return result, nil
+}
+
+// boNestedSchema is a TABLE NESTED_OBJECT (0x72) column schema: its keys and one type per key.
+type boNestedSchema struct {
+	keys  []string
+	types []byte
+}
+
+// readNestedSchema reads a NESTED_OBJECT schema: key count (each key >= 1 byte, so bounded by the
+// remaining bytes), the keys, then one type marker per key.
+func (d *Decoder) readNestedSchema() (boNestedSchema, error) {
+	n, err := d.readCount("NESTED_OBJECT key", 1)
+	if err != nil {
+		return boNestedSchema{}, err
+	}
+	sch := boNestedSchema{keys: make([]string, n)}
+	for i := 0; i < n; i++ {
+		if sch.keys[i], err = d.decodeStringValue(); err != nil {
+			return boNestedSchema{}, err
+		}
+	}
+	if uint64(n) > d.remaining() {
+		return boNestedSchema{}, ErrBufferTooShort
+	}
+	sch.types = append([]byte(nil), d.buf[d.pos:d.pos+n]...)
+	d.pos += n
+	return sch, nil
+}
+
+// decodeNestedObjectCell decodes one NESTED_OBJECT cell: one value per schema key, typed like a TABLE cell.
+func (d *Decoder) decodeNestedObjectCell(sch boNestedSchema) (interface{}, error) {
+	d.depth++
+	defer func() { d.depth-- }()
+	if d.depth > d.opts.MaxDepth {
+		return nil, ErrMaxDepthReached
+	}
+	if err := d.charge(uint64(len(sch.keys)), "NESTED_OBJECT"); err != nil {
+		return nil, err
+	}
+	obj := newObjBuilder(d.opts.OrderedObjects, len(sch.keys))
+	for i, k := range sch.keys {
+		v, err := d.decodeTableCell(sch.types[i])
+		if err != nil {
+			return nil, err
+		}
+		obj.set(k, v)
+	}
+	return obj.value(), nil
+}
+
+// decodeNestedTableCell decodes one NESTED_TABLE (0x71) cell: an item count, then that many values.
+func (d *Decoder) decodeNestedTableCell() (interface{}, error) {
+	d.depth++
+	defer func() { d.depth-- }()
+	if d.depth > d.opts.MaxDepth {
+		return nil, ErrMaxDepthReached
+	}
+	n, err := d.decodeVarint()
+	if err != nil {
+		return nil, err
+	}
+	if err := d.charge(n, "NESTED_TABLE"); err != nil {
+		return nil, err
+	}
+	items := make([]interface{}, 0, int(n))
+	for i := uint64(0); i < n; i++ {
+		v, err := d.decodeValue()
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, v)
+	}
+	return items, nil
+}
+
+// decodeTableCell decodes one TABLE (or NESTED_OBJECT) cell of a column type: typed columns are raw
+// fixed-width bytes, STRING columns a STRING / REF / DICT_REF, anything else a full value.
+func (d *Decoder) decodeTableCell(colType byte) (interface{}, error) {
+	var val interface{}
+	switch colType {
+	case TypePackedBool:
+		if d.pos >= len(d.buf) {
+			return nil, ErrBufferTooShort
+		}
+		val = d.buf[d.pos] != 0
+		d.pos++
+	case TypePackedInt8:
+		if d.pos >= len(d.buf) {
+			return nil, ErrBufferTooShort
+		}
+		val = int64(int8(d.buf[d.pos]))
+		d.pos++
+	case TypePackedInt16:
+		if d.pos+2 > len(d.buf) {
+			return nil, ErrBufferTooShort
+		}
+		v := int16(binary.LittleEndian.Uint16(d.buf[d.pos:]))
+		val = int64(v)
+		d.pos += 2
+	case TypePackedInt32:
+		if d.pos+4 > len(d.buf) {
+			return nil, ErrBufferTooShort
+		}
+		v := int32(binary.LittleEndian.Uint32(d.buf[d.pos:]))
+		val = int64(v)
+		d.pos += 4
+	case TypePackedFloat32: // raw cell, 4 bytes LE (SPECIFICATION.md raw-cell table)
+		if d.pos+4 > len(d.buf) {
+			return nil, ErrBufferTooShort
+		}
+		val = float64(math.Float32frombits(binary.LittleEndian.Uint32(d.buf[d.pos:])))
+		d.pos += 4
+	case TypePackedUint8: // raw cell, 1 byte unsigned
+		if d.pos >= len(d.buf) {
+			return nil, ErrBufferTooShort
+		}
+		val = int64(d.buf[d.pos])
+		d.pos++
+	case TypePackedFloat64:
+		if d.pos+8 > len(d.buf) {
+			return nil, ErrBufferTooShort
+		}
+		bits := binary.LittleEndian.Uint64(d.buf[d.pos:])
+		val = math.Float64frombits(bits)
+		d.pos += 8
+	case TypeString:
+		s, err := d.decodeStringValue()
+		if err != nil {
+			return nil, err
+		}
+		val = s
+	default: // TypeArray - mixed types
+		v, err := d.decodeValue()
+		if err != nil {
+			return nil, err
+		}
+		val = v
+	}
+	return val, nil
 }
 
 // decodeColumnar decodes column-major COLUMNAR format
@@ -1825,24 +2338,28 @@ func (d *Decoder) decodeColumnar() (interface{}, error) {
 		return nil, err
 	}
 
-	// Read number of columns
-	numCols, err := d.decodeVarint()
+	// Read number of columns (every column name takes >= 1 byte)
+	numCols, err := d.readCount("COLUMNAR column", 1)
 	if err != nil {
 		return nil, err
 	}
-
-	if numRows == 0 {
-		return []interface{}{}, nil
+	// rows + cells (RLE_CONST cells included) are charged BEFORE anything is built
+	if err := d.chargeTable(numRows, uint64(numCols), "COLUMNAR"); err != nil {
+		return nil, err
 	}
+
+	// NO early return on 0 rows: the column names / types (and COLUMNAR's column data, e.g. an
+	// RLE_CONST value) are on the wire even then, and a TABLE/COLUMNAR inside a container must
+	// consume them or the next value is read from the middle of this one (eb0beba1).
 
 	// Read column names - compact format (no type marker, just length + bytes)
 	colNames := make([]string, numCols)
-	for i := uint64(0); i < numCols; i++ {
+	for i := 0; i < numCols; i++ {
 		length, err := d.decodeVarint()
 		if err != nil {
 			return nil, err
 		}
-		if d.pos+int(length) > len(d.buf) {
+		if length > d.remaining() {
 			return nil, ErrBufferTooShort
 		}
 		colNames[i] = string(d.buf[d.pos : d.pos+int(length)])
@@ -1851,24 +2368,35 @@ func (d *Decoder) decodeColumnar() (interface{}, error) {
 
 	// Read column type markers
 	colTypes := make([]byte, numCols)
-	if d.pos+int(numCols) > len(d.buf) {
+	if uint64(numCols) > d.remaining() {
 		return nil, ErrBufferTooShort
 	}
-	for i := uint64(0); i < numCols; i++ {
+	for i := 0; i < numCols; i++ {
 		colTypes[i] = d.buf[d.pos]
 		d.pos++
+	}
+
+	// every row will own a copy of every key: charged BEFORE any row is built
+	if err := d.chargeRowKeys(numRows, colNames, "COLUMNAR keys"); err != nil {
+		return nil, err
+	}
+
+	// charged BEFORE rows are allocated from the declared row count
+	rowCount, err := d.chargeColumns("COLUMNAR", numRows, colTypes, true)
+	if err != nil {
+		return nil, err
 	}
 
 	// Initialize empty rows. rows[] keeps the typed builders so the cell loops
 	// below do not re-assert on every write; result[] is filled from them once
 	// every column has been read.
-	rows := make([]objBuilder, numRows)
-	for r := uint64(0); r < numRows; r++ {
-		rows[r] = newObjBuilder(d.opts.OrderedObjects, int(numCols))
+	rows := make([]objBuilder, rowCount)
+	for r := 0; r < rowCount; r++ {
+		rows[r] = newObjBuilder(d.opts.OrderedObjects, numCols)
 	}
 
 	// COLUMN-MAJOR: Read all values for each column
-	for col := uint64(0); col < numCols; col++ {
+	for col := 0; col < numCols; col++ {
 		colName := colNames[col]
 		colType := colTypes[col]
 
@@ -1877,6 +2405,9 @@ func (d *Decoder) decodeColumnar() (interface{}, error) {
 			// Constant column - single value replicated to all rows
 			constValue, err := d.decodeValue()
 			if err != nil {
+				return nil, err
+			}
+			if err := d.chargeRLEConst(numRows, constValue); err != nil {
 				return nil, err
 			}
 			for r := uint64(0); r < numRows; r++ {
@@ -1925,6 +2456,24 @@ func (d *Decoder) decodeColumnar() (interface{}, error) {
 				d.pos += 4
 			}
 
+		case TypePackedFloat32: // raw column, rows x 4 bytes LE (SPECIFICATION.md)
+			for r := uint64(0); r < numRows; r++ {
+				if d.pos+4 > len(d.buf) {
+					return nil, ErrBufferTooShort
+				}
+				rows[r].set(colName, float64(math.Float32frombits(binary.LittleEndian.Uint32(d.buf[d.pos:]))))
+				d.pos += 4
+			}
+
+		case TypePackedUint8: // raw column, rows x 1 byte unsigned
+			for r := uint64(0); r < numRows; r++ {
+				if d.pos >= len(d.buf) {
+					return nil, ErrBufferTooShort
+				}
+				rows[r].set(colName, int64(d.buf[d.pos]))
+				d.pos++
+			}
+
 		case TypePackedFloat64:
 			for r := uint64(0); r < numRows; r++ {
 				if d.pos+8 > len(d.buf) {
@@ -1956,8 +2505,8 @@ func (d *Decoder) decodeColumnar() (interface{}, error) {
 		}
 	}
 
-	result := make([]interface{}, numRows)
-	for r := uint64(0); r < numRows; r++ {
+	result := make([]interface{}, rowCount)
+	for r := 0; r < rowCount; r++ {
 		result[r] = rows[r].value()
 	}
 
@@ -1976,23 +2525,17 @@ func (d *Decoder) decodeStringValue() (string, error) {
 	case TypeString:
 		return d.decodeString()
 	case TypeRef:
-		idx, err := d.decodeVarint()
+		rs, err := d.resolveRef()
 		if err != nil {
 			return "", err
 		}
-		if int(idx) >= len(d.stringTable) {
-			return "", ErrInvalidRef
-		}
-		return d.stringTable[idx], nil
+		return rs, nil
 	case TypeDictRef:
-		idx, err := d.decodeVarint()
+		rs, err := d.resolveDictRef()
 		if err != nil {
 			return "", err
 		}
-		if int(idx) >= len(BoomDictionaryV1) {
-			return "", ErrInvalidDictRef
-		}
-		return BoomDictionaryV1[idx], nil
+		return rs, nil
 	default:
 		return "", fmt.Errorf("boom: expected string, ref, or dict_ref, got 0x%02x", typ)
 	}
@@ -2000,20 +2543,20 @@ func (d *Decoder) decodeStringValue() (string, error) {
 
 // decodePackedBool decodes a packed boolean array
 func (d *Decoder) decodePackedBool() (interface{}, error) {
-	length, err := d.decodeVarint()
+	// ceil(count/8) bytes, charged BEFORE the result is allocated (it used to be allocated first)
+	length, err := d.readCount("PACKED_BOOL", 0)
 	if err != nil {
+		return nil, err
+	}
+	if err := d.charge(uint64(length), "PACKED_BOOL"); err != nil {
 		return nil, err
 	}
 
 	result := make([]interface{}, length)
-	byteLen := (int(length) + 7) / 8
+	byteLen := (length + 7) / 8
 
-	if d.pos+byteLen > len(d.buf) {
-		return nil, ErrBufferTooShort
-	}
-
-	for i := uint64(0); i < length; i++ {
-		byteIdx := int(i) / 8
+	for i := 0; i < length; i++ {
+		byteIdx := i / 8
 		bitIdx := uint(i) % 8
 		result[i] = (d.buf[d.pos+byteIdx] & (1 << bitIdx)) != 0
 	}
@@ -2024,18 +2567,37 @@ func (d *Decoder) decodePackedBool() (interface{}, error) {
 
 // decodePackedInt8 decodes a packed int8 array
 func (d *Decoder) decodePackedInt8() (interface{}, error) {
-	length, err := d.decodeVarint()
+	length, err := d.readCount("PACKED_INT8", 1)
 	if err != nil {
 		return nil, err
 	}
-
-	if d.pos+int(length) > len(d.buf) {
-		return nil, ErrBufferTooShort
+	if err := d.charge(uint64(length), "PACKED_INT8"); err != nil {
+		return nil, err
 	}
 
 	result := make([]interface{}, length)
-	for i := uint64(0); i < length; i++ {
+	for i := 0; i < length; i++ {
 		result[i] = int64(int8(d.buf[d.pos]))
+		d.pos++
+	}
+
+	return result, nil
+}
+
+// decodePackedUint8 decodes a packed uint8 array (0x86). The declared count is bounded by
+// the bytes that actually arrived (1 B/elem) BEFORE anything is allocated.
+func (d *Decoder) decodePackedUint8() (interface{}, error) {
+	length, err := d.readCount("PACKED_UINT8", 1)
+	if err != nil {
+		return nil, err
+	}
+	if err := d.charge(uint64(length), "PACKED_UINT8"); err != nil {
+		return nil, err
+	}
+
+	result := make([]interface{}, length)
+	for i := 0; i < length; i++ {
+		result[i] = int64(d.buf[d.pos])
 		d.pos++
 	}
 
@@ -2044,17 +2606,16 @@ func (d *Decoder) decodePackedInt8() (interface{}, error) {
 
 // decodePackedInt16 decodes a packed int16 array
 func (d *Decoder) decodePackedInt16() (interface{}, error) {
-	length, err := d.decodeVarint()
+	length, err := d.readCount("PACKED_INT16", 2)
 	if err != nil {
 		return nil, err
 	}
-
-	if d.pos+int(length)*2 > len(d.buf) {
-		return nil, ErrBufferTooShort
+	if err := d.charge(uint64(length), "PACKED_INT16"); err != nil {
+		return nil, err
 	}
 
 	result := make([]interface{}, length)
-	for i := uint64(0); i < length; i++ {
+	for i := 0; i < length; i++ {
 		val := int16(binary.LittleEndian.Uint16(d.buf[d.pos:]))
 		result[i] = int64(val)
 		d.pos += 2
@@ -2065,17 +2626,16 @@ func (d *Decoder) decodePackedInt16() (interface{}, error) {
 
 // decodePackedInt32 decodes a packed int32 array
 func (d *Decoder) decodePackedInt32() (interface{}, error) {
-	length, err := d.decodeVarint()
+	length, err := d.readCount("PACKED_INT32", 4)
 	if err != nil {
 		return nil, err
 	}
-
-	if d.pos+int(length)*4 > len(d.buf) {
-		return nil, ErrBufferTooShort
+	if err := d.charge(uint64(length), "PACKED_INT32"); err != nil {
+		return nil, err
 	}
 
 	result := make([]interface{}, length)
-	for i := uint64(0); i < length; i++ {
+	for i := 0; i < length; i++ {
 		val := int32(binary.LittleEndian.Uint32(d.buf[d.pos:]))
 		result[i] = int64(val)
 		d.pos += 4
@@ -2086,17 +2646,16 @@ func (d *Decoder) decodePackedInt32() (interface{}, error) {
 
 // decodePackedFloat32 decodes a packed float32 array
 func (d *Decoder) decodePackedFloat32() (interface{}, error) {
-	length, err := d.decodeVarint()
+	length, err := d.readCount("PACKED_FLOAT32", 4)
 	if err != nil {
 		return nil, err
 	}
-
-	if d.pos+int(length)*4 > len(d.buf) {
-		return nil, ErrBufferTooShort
+	if err := d.charge(uint64(length), "PACKED_FLOAT32"); err != nil {
+		return nil, err
 	}
 
 	result := make([]interface{}, length)
-	for i := uint64(0); i < length; i++ {
+	for i := 0; i < length; i++ {
 		bits := binary.LittleEndian.Uint32(d.buf[d.pos:])
 		result[i] = float64(math.Float32frombits(bits))
 		d.pos += 4
@@ -2107,17 +2666,16 @@ func (d *Decoder) decodePackedFloat32() (interface{}, error) {
 
 // decodePackedFloat64 decodes a packed float64 array
 func (d *Decoder) decodePackedFloat64() (interface{}, error) {
-	length, err := d.decodeVarint()
+	length, err := d.readCount("PACKED_FLOAT64", 8)
 	if err != nil {
 		return nil, err
 	}
-
-	if d.pos+int(length)*8 > len(d.buf) {
-		return nil, ErrBufferTooShort
+	if err := d.charge(uint64(length), "PACKED_FLOAT64"); err != nil {
+		return nil, err
 	}
 
 	result := make([]interface{}, length)
-	for i := uint64(0); i < length; i++ {
+	for i := 0; i < length; i++ {
 		bits := binary.LittleEndian.Uint64(d.buf[d.pos:])
 		result[i] = math.Float64frombits(bits)
 		d.pos += 8

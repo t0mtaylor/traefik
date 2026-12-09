@@ -273,10 +273,16 @@ func clampLevel(level int) zstd.EncoderLevel {
 }
 
 // zstdCompress compresses data with ZSTD at the given level.
+//
+// WithSingleSegment(true): a single-segment frame ALWAYS carries Frame_Content_Size, which the
+// fleet now requires ("a ZSTD frame must declare its size", so a no-FCS bomb is refused at the
+// header everywhere). Without it klauspost omitted FCS on small inputs - measured 59 of 218 real
+// frames, every one from a 19-310 B input, i.e. exactly Quantum's sub-1 KB target.
 func zstdCompress(data []byte, level int) ([]byte, error) {
 	encoder, err := zstd.NewWriter(nil,
 		zstd.WithEncoderLevel(clampLevel(level)),
 		zstd.WithEncoderConcurrency(1),
+		zstd.WithSingleSegment(true),
 	)
 	if err != nil {
 		return nil, wrapErr(ErrZstd, err.Error())
@@ -292,6 +298,7 @@ func zstdCompressWithDict(data []byte, level int, dictData []byte) ([]byte, erro
 		zstd.WithEncoderLevel(clampLevel(level)),
 		zstd.WithEncoderConcurrency(1),
 		zstd.WithEncoderDict(dictData),
+		zstd.WithSingleSegment(true), // always carry Frame_Content_Size (see zstdCompress)
 	)
 	if err != nil {
 		return nil, wrapErr(ErrZstd, err.Error())

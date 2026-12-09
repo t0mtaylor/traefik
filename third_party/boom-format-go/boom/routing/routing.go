@@ -37,6 +37,7 @@ package boomrouting
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 )
@@ -63,6 +64,24 @@ const (
 	Streaming_lz     Engine = "streaming-lz" // BOOM v2 flag 0x81, block-based
 	Quantum_json     Engine = "quantum-json" // BOOM v2 flag 0x25, RAW+ZSTD strategy 0x51 via libboom_lz
 	Quantum_boom     Engine = "quantum-boom" // BOOM v2 flag 0x26, for an already-.boom body
+	// Json_struct_ppmd is BOOM v2 flag 0x29, structural PPMd JSON. OCTETS kind
+	// (byte-exact, pretty bodies included); whole-body only; wasm cannot decode
+	// it yet, so a server must leave it out of `available` until clients can.
+	Json_struct_ppmd Engine = "json-struct-ppmd"
+	// Ppt28_interactive and Ppt28_batch are BOOM v2 flag 0x28, primed PPMd
+	// text. They share the wire flag and differ only in the ENCODER mode:
+	// interactive admits CM coders only when the whole input is <= 8,192 B,
+	// batch admits them at any size and is therefore declared batch-only.
+	Ppt28_interactive Engine = "ppt28-interactive"
+	Ppt28_batch       Engine = "ppt28-batch"
+	// Ppmd_text is BOOM v2 flag 0x1B, PPMd Text (two methods: var.H 0x02, var.I 0x01).
+	// OCTETS kind, text only, batch-only; defined in the table but not yet a row
+	// candidate (merge/ppmd-0x1b) - routing it is a measured decision, not a merge one.
+	Ppmd_text Engine = "ppmd-text"
+	// Json_ppmd_dict is BOOM v2 flag 0x27, dict-primed PPMd over the EXACT bytes
+	// (UTF-8 BOM and non-UTF-8 charsets round-trip). OCTETS kind, batch-only,
+	// whole-body only; its only shape is ShapeJson_octets (2026-11-17).
+	Json_ppmd_dict Engine = "json-ppmd-dict"
 )
 
 // EngineKind is what a codec's decoder gives back, which decides how its
@@ -91,12 +110,15 @@ const (
 	ShapeText        Shape = "text"        // HTML / CSS / JS / XML / plain text
 	ShapeBoom_binary Shape = "boom-binary" // already a BOOM frame; only Quantum applies
 	ShapeOpaque      Shape = "opaque"      // anything else -> never encoded
+	// claims JSON but starts with a UTF-8 BOM or is not valid UTF-8 (Shift-JIS,
+	// Latin-1, ...): only exact-BYTE engines apply. See ClassifyShape.
+	ShapeJson_octets Shape = "json-octets"
 )
 
 // allShapes is a FIXED iteration order for Validate. Go map iteration is
 // randomised, and a validator whose error message depends on the run is a
 // validator nobody can diff.
-var allShapes = []Shape{ShapeJson, ShapeText, ShapeBoom_binary, ShapeOpaque}
+var allShapes = []Shape{ShapeJson, ShapeText, ShapeBoom_binary, ShapeOpaque, ShapeJson_octets}
 
 // Exactness is whether the consumer requires the original octets back.
 type Exactness string
@@ -156,6 +178,9 @@ const (
 	GateNotByteExact     GateCode = "not-byte-exact"
 	GateOverBudget       GateCode = "over-budget"
 	GateProfileExcluded  GateCode = "profile-excluded"
+	// GateNeedsWholeBody: the caller is streaming (Features.StreamedBody) and the
+	// engine is not declared Streamable. Only buffering the body can admit it.
+	GateNeedsWholeBody GateCode = "needs-whole-body"
 )
 
 // DeclineReason says why a body is not being encoded at all. The empty string
@@ -182,6 +207,172 @@ type EngineSpec struct {
 	// the JSON emits every profile -- so a nil slice here means the artifact is
 	// stale, not that the engine is unrestricted.
 	Profiles []Profile
+	// Streamable: the encoder emits frames from a STREAMED body in bounded
+	// memory. False (the zero value, deliberately) means it needs the whole body
+	// and is gated GateNeedsWholeBody when Features.StreamedBody is set.
+	Streamable bool
+	// RequestPath is the engine's PER-REQUEST encoder knobs (a server encoding a
+	// response on the fly; never wire, never pre-compression or the cache fill).
+	// nil = the engine has none. The same values libboom_lz and the C servers
+	// read from routing_c.h (BOOM_ENGINE_<ID>_REQUEST_PRUNE*).
+	RequestPath *RequestPath
+	// CacheFill is the engine's ENCODE-ONCE CACHE FILL rule: which frame a
+	// server's background fill stores (CacheFillPrefersBatch). Never wire, never
+	// the per-request path. nil = the engine is not a cache-fill candidate.
+	// routing_c.h: BOOM_ENGINE_<ID>_FILL_*.
+	CacheFill *CacheFill
+}
+
+// PolicyValue is one server-policy value: its default and the bounds a server-level directive may
+// move it within. Unit is "bytes", "ms" or "count".
+type PolicyValue struct {
+	Default, Min, Max int64
+	Unit              string
+}
+
+// Clamp moves a configured value into [Min, Max]: what a server does with a directive's value.
+func (v PolicyValue) Clamp(x int64) int64 {
+	if x < v.Min {
+		return v.Min
+	}
+	if x > v.Max {
+		return v.Max
+	}
+	return x
+}
+
+// ServerPolicy is the web-text 0x28 server policy (routing-table.json serverPolicy, generated; the
+// C modules read the same values from routing_c.h BOOM_SERVER_POLICY_*). Overrides are SERVER
+// level only, never per route. 0 is never "unlimited": where Min > 0, a configured 0 means Default.
+type ServerPolicy struct {
+	// InlineMaxBytes: the largest body encoded inline; above it, the bounded encode pool.
+	InlineMaxBytes PolicyValue
+	// SyncMaxBytes: the largest body encoded 0x28 for this response; above it, the counted
+	// fallback now and 0x28 in the background into the encode-once cache. Clamped to CollectMaxBytes.
+	SyncMaxBytes PolicyValue
+	// CollectMaxBytes: the HARD collection ceiling, enforced while data arrives.
+	CollectMaxBytes PolicyValue
+	// EncodeSlots: concurrent pooled 0x28 encodes per server; each warmed lane is ~734 MiB.
+	EncodeSlots PolicyValue
+	// BusyWaitMs: how long a request waits for a free slot before the counted `busy` fallback.
+	BusyWaitMs PolicyValue
+	// CacheSizeBytes: the encode-once cache cap per process; 0 = no cache.
+	CacheSizeBytes PolicyValue
+	// ReleaseSizeBytes: release the lane's 0x28 arena after an encode at least this large; 0 = never.
+	ReleaseSizeBytes PolicyValue
+	// AsyncMaxInflight: background (cache-fill) encodes in flight per process. Fixed.
+	AsyncMaxInflight PolicyValue
+	// PpmdMaxBytes: the largest body offered to PPMd Text (0x1B) on the request path; 0 = none.
+	PpmdMaxBytes PolicyValue
+	// PrimedModelCacheMiB: the process-wide cap on cached primed PPMd MODEL snapshots
+	// (libboom_lz boom_ppmd_dict_cache_set_cap_mib, ffi >= 12700). Not CacheSizeBytes, which caps
+	// the 0x28 encoded-response cache.
+	PrimedModelCacheMiB PolicyValue
+}
+
+// Policy returns the generated server policy (a copy).
+func Policy() ServerPolicy { return serverPolicy }
+
+// serverPolicyValueMax: a C int / 31-bit size, what the C modules parse (table.ts SERVER_POLICY_VALUE_MAX).
+const serverPolicyValueMax = 2147483647
+
+func validateServerPolicy(p ServerPolicy) error {
+	named := []struct {
+		name string
+		v    PolicyValue
+	}{
+		{"inlineMaxBytes", p.InlineMaxBytes}, {"syncMaxBytes", p.SyncMaxBytes},
+		{"collectMaxBytes", p.CollectMaxBytes}, {"encodeSlots", p.EncodeSlots},
+		{"busyWaitMs", p.BusyWaitMs}, {"cacheSizeBytes", p.CacheSizeBytes},
+		{"releaseSizeBytes", p.ReleaseSizeBytes}, {"asyncMaxInflight", p.AsyncMaxInflight},
+		{"ppmdMaxBytes", p.PpmdMaxBytes}, {"primedModelCacheMiB", p.PrimedModelCacheMiB},
+	}
+	for _, n := range named {
+		v := n.v
+		for _, f := range []struct {
+			field string
+			x     int64
+		}{{"default", v.Default}, {"min", v.Min}, {"max", v.Max}} {
+			if f.x < 0 || f.x > serverPolicyValueMax {
+				return tableErrf("serverPolicy.%s.%s must be an integer in 0..%d, got %d", n.name, f.field, serverPolicyValueMax, f.x)
+			}
+		}
+		if v.Unit != "bytes" && v.Unit != "ms" && v.Unit != "count" && v.Unit != "MiB" {
+			return tableErrf("serverPolicy.%s.unit '%s' is not one of bytes, ms, count, MiB", n.name, v.Unit)
+		}
+		if v.Min > v.Max {
+			return tableErrf("serverPolicy.%s min %d is above max %d", n.name, v.Min, v.Max)
+		}
+		if v.Default < v.Min || v.Default > v.Max {
+			return tableErrf("serverPolicy.%s.default %d is outside its bounds [%d, %d]", n.name, v.Default, v.Min, v.Max)
+		}
+	}
+	for _, n := range named[:4] { // the three sizes and the slots: 0 is never "unlimited" / "no encodes"
+		if n.v.Min < 1 {
+			return tableErrf("serverPolicy.%s.min must be >= 1", n.name)
+		}
+	}
+	if p.AsyncMaxInflight.Min < 1 {
+		return tableErrf("serverPolicy.asyncMaxInflight.min must be >= 1")
+	}
+	if p.InlineMaxBytes.Default > p.CollectMaxBytes.Default {
+		return tableErrf("serverPolicy.inlineMaxBytes.default %d exceeds collectMaxBytes.default %d",
+			p.InlineMaxBytes.Default, p.CollectMaxBytes.Default)
+	}
+	if p.SyncMaxBytes.Default > p.CollectMaxBytes.Default {
+		return tableErrf("serverPolicy.syncMaxBytes.default %d exceeds collectMaxBytes.default %d",
+			p.SyncMaxBytes.Default, p.CollectMaxBytes.Default)
+	}
+	if p.InlineMaxBytes.Default > p.SyncMaxBytes.Default {
+		return tableErrf("serverPolicy.inlineMaxBytes.default %d exceeds syncMaxBytes.default %d",
+			p.InlineMaxBytes.Default, p.SyncMaxBytes.Default)
+	}
+	return nil
+}
+
+// PruneMode is libboom_lz's request-path pruning of an engine's own encoder
+// tournament (primed_ppmd_text.hpp PRUNE_*; routing_c.h BOOM_PPT_PRUNE_*). The
+// constants are GENERATED (table_generated.go) from the one map both generators
+// read, scripts/lib/routing-prune-modes.mjs.
+type PruneMode int
+
+// String is the routing-table name ("cascade", ...), or "prune(N)" if unknown.
+func (m PruneMode) String() string {
+	if n, ok := pruneModeNames[m]; ok {
+		return n
+	}
+	return fmt.Sprintf("prune(%d)", int(m))
+}
+
+// RequestPath: a body of at least PruneMinBytes builds only the variants Prune
+// names (libboom_lz boom_primed_text_encode_ex mode 2 applies it itself; a Go
+// server reads it to know where mode 2 starts differing from mode 1).
+type RequestPath struct {
+	PruneMinBytes int64
+	Prune         PruneMode
+}
+
+// CacheFill: store the batch frame B instead of the request-path frame R only if
+// size(B) < size(R) AND the minimum of DecodeReps measured decodes of B on the
+// serving host is <= Margin x max(n / DecodeBytesPerSec, DecodeFloorMs).
+// Timing-based on purpose (host-dependent by design), never a size band.
+type CacheFill struct {
+	DecodeBytesPerSec int64
+	DecodeFloorMs     float64
+	Margin            float64
+	DecodeReps        int
+}
+
+// DecodeBudgetMs is the rule's decode budget for an n-byte body, in ms
+// (src/routing/table.ts cacheFillDecodeBudgetMs).
+func (c CacheFill) DecodeBudgetMs(n int64) float64 {
+	return c.Margin * math.Max(float64(n)*1000/float64(c.DecodeBytesPerSec), c.DecodeFloorMs)
+}
+
+// PrefersBatch is the decision: true = store the batch frame. decodeMs is the
+// min of DecodeReps decodes of it (src/routing/table.ts cacheFillPrefersBatch).
+func (c CacheFill) PrefersBatch(n int64, batchSize, requestSize int, decodeMs float64) bool {
+	return batchSize < requestSize && decodeMs <= c.DecodeBudgetMs(n)
 }
 
 // Accepts reports whether this engine can accept the given shape.
@@ -209,6 +400,10 @@ type Row struct {
 	// partial map, because a missing profile would otherwise fall back to some
 	// default and quietly change a row's behaviour.
 	MaxCandidates map[Profile]int
+	// CandidateProfiles restricts named candidates to the listed profiles, ANDed
+	// with the engine's own Profiles. A candidate absent from the map is
+	// restricted by its engine alone. See the reference's `candidateProfiles`.
+	CandidateProfiles map[Engine][]Profile
 	// Quality for the rANS engines; -1 where the engine has none (the Go
 	// stand-in for the reference's `null`).
 	Quality int
@@ -247,6 +442,11 @@ type Features struct {
 	// verify-on-selection is the AUTHORITY. False negatives cost a candidate;
 	// false positives cost a dropped candidate. Neither can ship a wrong body.
 	LooksMinified bool
+	// StreamedBody: the encoder will NOT be handed the whole body (a chunked /
+	// streamed path that has committed to emitting frames before the body
+	// ends). The zero value means the whole body is in memory, which is what
+	// every caller meant before the field existed.
+	StreamedBody bool
 }
 
 // Candidate is one encode attempt, with the comparison the gate decided it earns.
@@ -360,6 +560,15 @@ func declineWith(band, row string, reason DeclineReason, gated []GatedEngine) De
 // the generator always emits the full list, so the only way to see an empty one
 // is a stale artifact, and silently refusing every engine there would turn a
 // regeneration miss into a fleet-wide passthrough.
+func profileIn(ps []Profile, profile Profile) bool {
+	for _, p := range ps {
+		if p == profile {
+			return true
+		}
+	}
+	return false
+}
+
 func profileAdmits(spec EngineSpec, profile Profile) bool {
 	if len(spec.Profiles) == 0 {
 		return true
@@ -475,6 +684,26 @@ func Route(f Features, available map[Engine]bool, profile Profile) Decision {
 			})
 			continue
 		}
+		if local, ok := row.CandidateProfiles[engine]; ok && !profileIn(local, profile) {
+			gated = append(gated, GatedEngine{
+				Engine: engine,
+				Code:   GateProfileExcluded,
+				Detail: fmt.Sprintf("row '%s' admits it for %s only, not '%s'",
+					row.ID, joinProfiles(local), profile),
+			})
+			continue
+		}
+
+		// WHOLE-BODY IS ELIGIBILITY TOO: on a streamed path no budget or profile
+		// can hand a buffering encoder a body the caller does not hold.
+		if f.StreamedBody && !spec.Streamable {
+			gated = append(gated, GatedEngine{
+				Engine: engine,
+				Code:   GateNeedsWholeBody,
+				Detail: "the caller is streaming this body and the engine needs all of it",
+			})
+			continue
+		}
 
 		if len(chosen) >= budget {
 			gated = append(gated, GatedEngine{
@@ -580,6 +809,46 @@ func Validate() error {
 			}
 		}
 	}
+	if err := validateServerPolicy(serverPolicy); err != nil {
+		return err
+	}
+	// Sorted engine order: the error must not depend on map iteration.
+	for _, engine := range KnownEngines() {
+		if err := validateEngineKnobs(engine, engineSpecs[engine]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateEngineKnobs refuses the per-request / cache-fill values that
+// src/routing/table.ts and generate-server-codec-tables.mjs refuse.
+func validateEngineKnobs(engine Engine, spec EngineSpec) error {
+	if rp := spec.RequestPath; rp != nil {
+		if rp.PruneMinBytes < 1 {
+			return tableErrf("engine '%s' requestPath.pruneMinBytes must be a positive integer, got %d", engine, rp.PruneMinBytes)
+		}
+		if _, ok := pruneModeNames[rp.Prune]; !ok {
+			return tableErrf("engine '%s' requestPath.prune %d is not a codec prune mode", engine, int(rp.Prune))
+		}
+	}
+	if cf := spec.CacheFill; cf != nil {
+		if cf.DecodeBytesPerSec < 1 {
+			return tableErrf("engine '%s' cacheFill.decodeBytesPerSec must be a positive integer, got %d", engine, cf.DecodeBytesPerSec)
+		}
+		if !(cf.DecodeFloorMs > 0) || math.IsInf(cf.DecodeFloorMs, 0) {
+			return tableErrf("engine '%s' cacheFill.decodeFloorMs must be a positive number, got %v", engine, cf.DecodeFloorMs)
+		}
+		if !(cf.Margin > 0 && cf.Margin <= 1) {
+			return tableErrf("engine '%s' cacheFill.margin must be in (0, 1], got %v", engine, cf.Margin)
+		}
+		if cf.DecodeReps < 1 || cf.DecodeReps > 16 {
+			return tableErrf("engine '%s' cacheFill.decodeReps must be an integer in 1..16, got %d", engine, cf.DecodeReps)
+		}
+		if !profileAdmits(spec, ProfileBatch) {
+			return tableErrf("engine '%s' declares cacheFill but cannot run in the batch profile", engine)
+		}
+	}
 	return nil
 }
 
@@ -631,6 +900,36 @@ func validateRow(band Band, shape Shape, row Row) error {
 			}
 			return tableErrf("row '%s' (shape '%s') names engine '%s', which accepts only %s",
 				row.ID, shape, engine, strings.Join(names, "/"))
+		}
+	}
+	for engine, ps := range row.CandidateProfiles {
+		if !seen[engine] {
+			return tableErrf("row '%s' candidateProfiles names '%s', which is not one of its candidates",
+				row.ID, engine)
+		}
+		if len(ps) == 0 {
+			return tableErrf("row '%s' candidateProfiles.%s is empty, so the candidate can never be chosen",
+				row.ID, engine)
+		}
+		for _, p := range ps {
+			if !knownProfile(p) {
+				return tableErrf("row '%s' candidateProfiles.%s names unknown profile '%s'", row.ID, engine, p)
+			}
+		}
+	}
+	// Every profile must have at least one admitted candidate, or that profile
+	// would silently stop compressing this shape.
+	for _, profile := range RoutingProfiles {
+		reachable := false
+		for _, engine := range row.Candidates {
+			local, restricted := row.CandidateProfiles[engine]
+			if profileAdmits(engineSpecs[engine], profile) && (!restricted || profileIn(local, profile)) {
+				reachable = true
+				break
+			}
+		}
+		if !reachable {
+			return tableErrf("row '%s' has no candidate admitted in profile '%s'", row.ID, profile)
 		}
 	}
 	// A row whose floor exceeds its band can never fire.

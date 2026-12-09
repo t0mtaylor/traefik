@@ -355,7 +355,9 @@ func TestMicroFutureVersionRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cannot read intact.micro: %v", err)
 	}
-	for _, b := range []byte{0xB0, 0xB2, 0xB7, 0xB8, 0xBA, 0xBF} {
+	// 0xB2 is now a REAL version (v2 infix-LZ); the remaining bytes are the
+	// reserved/future headers this build must still report as "not this format".
+	for _, b := range []byte{0xB0, 0xB3, 0xB7, 0xB8, 0xBA, 0xBF} {
 		forged := append([]byte(nil), src...)
 		forged[0] = b
 		out, err := MicroDecodeNative(forged)

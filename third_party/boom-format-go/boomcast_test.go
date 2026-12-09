@@ -2,6 +2,8 @@ package boom
 
 import (
 	"encoding/json"
+	"io"
+	"os"
 	"strings"
 	"testing"
 )
@@ -771,5 +773,111 @@ func TestBOOMCastCrossLanguageFixture(t *testing.T) {
 	var jsonCheck interface{}
 	if err := json.Unmarshal([]byte(jsonStr), &jsonCheck); err != nil {
 		t.Fatalf("Generated JSON is invalid: %v", err)
+	}
+}
+
+// Real feed regression (test/fixtures/boomcast-real/PROVENANCE.md): one enclosure in
+// feed.theskepticsguide.org carries a URL in length=. With int fields, encoding/xml
+// failed the WHOLE feed ("strconv.ParseInt: parsing \"https://...\"") before 2026-11-16.
+func TestFromRSSRealFeedNonIntegerEnclosureLength(t *testing.T) {
+	raw, err := os.ReadFile("../../test/fixtures/boomcast-real/theskepticsguide-sgu.xml")
+	if err != nil {
+		t.Fatalf("real fixture missing: %v", err)
+	}
+	if !strings.Contains(string(raw), `length="https://`) {
+		t.Fatal("fixture no longer has the non-integer length= it pins")
+	}
+	doc, err := FromRSS(string(raw))
+	if err != nil {
+		t.Fatalf("FromRSS: %v", err)
+	}
+	if n := len(doc.BOOMCast.Feed.Episodes); n != 1115 {
+		t.Fatalf("episodes = %d, want 1115", n)
+	}
+	enc, err := EncodeBOOMCast(doc)
+	if err != nil {
+		t.Fatalf("EncodeBOOMCast: %v", err)
+	}
+	dec, err := DecodeBOOMCast(enc)
+	if err != nil {
+		t.Fatalf("DecodeBOOMCast: %v", err)
+	}
+	a, _ := json.Marshal(doc)
+	b, _ := json.Marshal(dec)
+	if string(a) != string(b) {
+		t.Fatal("round trip changed the document")
+	}
+}
+
+// roundTripRealFeed parses a real fixture and checks encode->decode preserves it.
+func roundTripRealFeed(t *testing.T, name string) *BOOMCastDocument {
+	t.Helper()
+	raw, err := os.ReadFile("../../test/fixtures/boomcast-real/" + name)
+	if err != nil {
+		t.Fatalf("real fixture missing: %v", err)
+	}
+	doc, err := FromRSS(string(raw))
+	if err != nil {
+		t.Fatalf("FromRSS: %v", err)
+	}
+	enc, err := EncodeBOOMCast(doc)
+	if err != nil {
+		t.Fatalf("EncodeBOOMCast: %v", err)
+	}
+	dec, err := DecodeBOOMCast(enc)
+	if err != nil {
+		t.Fatalf("DecodeBOOMCast: %v", err)
+	}
+	a, _ := json.Marshal(doc)
+	b, _ := json.Marshal(dec)
+	if string(a) != string(b) {
+		t.Fatal("round trip changed the document")
+	}
+	return doc
+}
+
+// Real feed regression (podcast-rss-heldout2): podcasts.townsquaredigital.com's
+// xxl_debates feed has an unescaped '&' ("A&R"). encoding/xml rejected the whole feed
+// ("XML syntax error ... invalid char") before 2026-11-16; FromRSS now retries with
+// bare ampersands escaped.
+func TestFromRSSRealFeedBareAmpersand(t *testing.T) {
+	doc := roundTripRealFeed(t, "townsquare-xxl-debates.xml")
+	if n := len(doc.BOOMCast.Feed.Episodes); n != 4 {
+		t.Fatalf("episodes = %d, want 4", n)
+	}
+	// The repair must only touch the bare '&': a well-formed reference elsewhere in the
+	// same feed (&amp; / &#...;) still decodes to its character.
+	if got := replaceBareAmpersands("A&R &amp; &#43; &#x2B; &lt;"); got != "A&amp;R &amp; &#43; &#x2B; &lt;" {
+		t.Fatalf("replaceBareAmpersands = %q", got)
+	}
+}
+
+// Real feed regression (podcast-rss-heldout2): www.simpletoremember.com's judaism feed
+// declares encoding="iso-8859-1". encoding/xml has no charset support and refused it
+// ("encoding \"iso-8859-1\" declared but Decoder.CharsetReader is nil") before 2026-11-16.
+func TestFromRSSRealFeedLatin1Declaration(t *testing.T) {
+	doc := roundTripRealFeed(t, "simpletoremember-judaism.xml")
+	if doc.BOOMCast.Feed.Title != "Judaism" {
+		t.Fatalf("title = %q", doc.BOOMCast.Feed.Title)
+	}
+}
+
+// The latin-1 reader must transcode real ISO-8859-1 bytes but pass valid UTF-8 through.
+func TestRSSCharsetReader(t *testing.T) {
+	r, err := rssCharsetReader("ISO-8859-1", strings.NewReader("caf\xe9 \x93q\x94"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(r)
+	if string(got) != "café “q”" {
+		t.Fatalf("latin-1/1252 transcode = %q", got)
+	}
+	r, _ = rssCharsetReader("iso-8859-1", strings.NewReader("café"))
+	got, _ = io.ReadAll(r)
+	if string(got) != "café" {
+		t.Fatalf("valid UTF-8 was altered: %q", got)
+	}
+	if _, err := rssCharsetReader("shift_jis", strings.NewReader("x")); err == nil {
+		t.Fatal("an unsupported charset must be refused, not guessed")
 	}
 }

@@ -60,6 +60,29 @@ func JSONHUnpack(input []byte) []byte {
 	return result
 }
 
+// jsonhUnpackBounded is JSONHUnpack with the decompression-amplification bound: the exact
+// output size is computed FIRST (each 0xFE+id token expands to at most `"updated_at":`, 13
+// bytes, ~6.5x), refused if it exceeds budget, and only then is the output built. A hostile
+// frame of all 0xFE 0x0A would otherwise expand 6.5x with no ceiling.
+func jsonhUnpackBounded(input []byte, budget uint64) ([]byte, error) {
+	var produced uint64
+	for i := 0; i < len(input); {
+		if input[i] == jsonhMarker && i+1 < len(input) {
+			if pat := findJSONHPattern(input[i+1]); pat != nil {
+				produced += uint64(len(pat))
+				i += 2
+				continue
+			}
+		}
+		produced++
+		i++
+	}
+	if produced > budget {
+		return nil, transformAmplificationErr("JSONH unpack", produced, budget)
+	}
+	return JSONHUnpack(input), nil
+}
+
 // findJSONHPattern returns the pattern bytes for a given key ID, or nil if not found.
 func findJSONHPattern(keyID byte) []byte {
 	for _, p := range jsonhPatterns {

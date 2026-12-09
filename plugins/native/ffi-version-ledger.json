@@ -1,0 +1,243 @@
+{
+  "$comment": [
+    "SINGLE SOURCE OF TRUTH for boom_ffi_version() numbers (plugins/native/boom_lz_ffi.cpp).",
+    "Allocate a number HERE first, in its own commit, before using it: the value was renumbered",
+    "three times on 2026-11-16 (11800 -> 11900 -> 12000) as concurrent branches collided, which",
+    "a reviewer caught and a build did not. scripts/check-ffi-ledger.mjs (run by `make test` in",
+    "plugins/native and by npm run build) fails when the compiled value is not the newest entry,",
+    "when a number repeats, or when an entry has no matching \"1.x.0\" line in the source comment.",
+    "Entries up to 12000 were back-filled on 2026-11-16 from the boom_ffi_version() comment",
+    "block; their commits were not recorded there and are not guessed here."
+  ],
+  "$followups": [
+    {
+      "id": "capability-query",
+      "note": "Version-number gating (bindings check boom_ffi_version() >= N) forces independent features into one merge order. Proposed: a capability query, e.g. int boom_has_feature(const char* name) with names like \"decode_alloc\", \"tiny_frame\", so independent features can land in any order. Lead, 2026-11-21: follow-up."
+    }
+  ],
+  "entries": [
+    {
+      "version": 10300,
+      "semver": "1.3.0",
+      "feature": "added BC7 lossless tournament (sub-formats 0x07/0x0C/0x0D)"
+    },
+    {
+      "version": 10400,
+      "semver": "1.4.0",
+      "feature": "added boom_text_decode_streaming (flag 0x81) + boom_css_micro_decode;"
+    },
+    {
+      "version": 10500,
+      "semver": "1.5.0",
+      "feature": "added boom_css_micro_encode + boom_css_micro_max_size (closes the"
+    },
+    {
+      "version": 10600,
+      "semver": "1.6.0",
+      "feature": "added boom_micro_encode / boom_micro_decode / boom_micro_max_size"
+    },
+    {
+      "version": 10700,
+      "semver": "1.7.0",
+      "feature": "boom_micro_decode now returns -3 (not -1) when a declared LIMIT is"
+    },
+    {
+      "version": 10800,
+      "semver": "1.8.0",
+      "feature": "A2 + A3 DECODE."
+    },
+    {
+      "version": 10900,
+      "semver": "1.9.0",
+      "feature": "QUANTUM STRATEGY-MARKER INVERSION. boom_quantum_decode_json and"
+    },
+    {
+      "version": 11000,
+      "semver": "1.10.0",
+      "feature": "BOOM MICRO v2 (infix-LZ, header 0xB2). boom_micro_encode now emits"
+    },
+    {
+      "version": 11100,
+      "semver": "1.11.0",
+      "feature": "added boom_json_ppmd_dict_decode (flag 0x27, FLAG_JSON_PPMD_DICT):"
+    },
+    {
+      "version": 11200,
+      "semver": "1.12.0",
+      "feature": "added boom_json_struct_ppmd_decode + boom_json_struct_ppmd_dict_id"
+    },
+    {
+      "version": 11300,
+      "semver": "1.13.0",
+      "feature": "flag 0x29 gains transform bit 0x08 TOKPACK (still RESEARCH, unreleased):"
+    },
+    {
+      "version": 11400,
+      "semver": "1.14.0",
+      "feature": "added flag 0x28 PRIMED PPMd TEXT (RESEARCH, unreleased; web HTML/CSS/JS):"
+    },
+    {
+      "version": 11500,
+      "semver": "1.15.0",
+      "feature": "flag 0x29 gains transform bit 0x10 TOKREF (RESEARCH, unreleased): TOKPACK with"
+    },
+    {
+      "version": 11600,
+      "semver": "1.16.0",
+      "feature": "added boom_primed_text_register_cm_dict (flag 0x28 primed-CM registry entries,"
+    },
+    {
+      "version": 11700,
+      "semver": "1.17.0",
+      "feature": "added boom_json_lz_turbo_encode / boom_json_lz_turbo_max_size (flag 0x16"
+    },
+    {
+      "version": 11800,
+      "semver": "1.18.0",
+      "feature": "Quantum decode (boom_quantum_decode_json / _binary) caps output at the"
+    },
+    {
+      "version": 11900,
+      "semver": "1.19.0",
+      "feature": "standalone-DDS (0x0d 0x70, boom_bc7_decode_lossless) is bounded: the texture"
+    },
+    {
+      "version": 12000,
+      "semver": "1.20.0",
+      "feature": "PPMd TEXT (flag 0x1B), merged from main (merge/ppmd-0x1b). New"
+    },
+    {
+      "version": 12100,
+      "semver": "1.21.0",
+      "feature": "added boom_primed_text_prime(type_mask): build the 0x28 primed snapshots now",
+      "date": "2026-11-16",
+      "by": "workstream E (routing / server modules)"
+    },
+    {
+      "version": 12200,
+      "semver": "1.22.0",
+      "feature": "PPMd-family ENCODE in the library: boom_json_struct_ppmd_encode / _encode_best /",
+      "date": "2026-11-16",
+      "by": "claude-encode-agent (0x28/0x29 encode)"
+    },
+    {
+      "version": 12300,
+      "semver": "1.23.0",
+      "feature": "Quantum hardening: 0x03/0x0a refused, 0x08/0x09 value interning inverted, browserHardCap encode gate, exact 0x70 inner-stage caps",
+      "date": "2026-11-16",
+      "by": "integration agent (native Quantum batch)"
+    },
+    {
+      "version": 12400,
+      "semver": "1.24.0",
+      "feature": "added boom_primed_text_warm_thread / boom_primed_text_release_thread (0x28 per-thread arena + CM workspaces)",
+      "date": "2026-11-16",
+      "by": "ppt-p4 agent (0x28 latency/memory)"
+    },
+    {
+      "version": 12500,
+      "semver": "1.25.0",
+      "feature": "boom_primed_text_encode_ex mode 2: 0x28 request-path pruned (cascade) tournament, threshold from routing_c.h",
+      "date": "2026-11-16",
+      "by": "ppt-p4 agent (0x28 latency/memory)"
+    },
+    {
+      "version": 12600,
+      "semver": "1.26.0",
+      "feature": "added boom_primed_text_prefault; 0x28 snapshots in read-only shared mappings, copy-on-write PPMd restore + CM self-check view, every frame self-checked",
+      "date": "2026-11-17",
+      "by": "ppt-p5 agent (0x28 self-check copy + master warm)"
+    },
+    {
+      "version": 12700,
+      "semver": "1.27.0",
+      "feature": "0x27/0x29 primed decode restores a cached primed-model snapshot (ppmd_dict_snapshot_cache.hpp, LRU, $BOOM_PPT_MODEL_CACHE_MIB); added boom_ppmd_dict_cache_set_cap_mib / boom_ppmd_dict_cache_stats / boom_ppmd_dict_cache_clear",
+      "date": "2026-11-17",
+      "by": "json-losers research agent (0x27/0x29 decode snapshot cache)"
+    },
+    {
+      "version": 12800,
+      "semver": "1.28.0",
+      "feature": "Binary Object PACKED_UINT8 (value marker 0x86): boom_binary_decode reads it (count bounded by remaining bytes) and boom_binary_encode emits it for all-integer arrays in 0..255 with a value > 127",
+      "date": "2026-11-17",
+      "by": "json-losers research agent (embeddings option B)"
+    },
+    {
+      "version": 12900,
+      "semver": "1.29.0",
+      "feature": "PPMd Text 0x1B methods 0x03 (var.H + CRC32) and 0x04 (var.I + CRC32): boom_ppmd_text_decode{,_frame} verify the reflected CRC-32 of the original bytes (mismatch = -5, integrity check failed, nothing written); boom_ppmd_text_encode{,_bounded} accept method 0x03",
+      "date": "2026-11-17",
+      "by": "encode agent (0x1B integrity)"
+    },
+    {
+      "version": 13000,
+      "semver": "1.30.0",
+      "feature": "Flag 0x29 transform bit 5 INTLANE (two-lane integer arrays: INT8 / UINT8 / SIGNBITS through the BOOM Micro range coder; spec JSON-STRUCTURAL-PPMD-FRAME section 4.5): boom_json_struct_ppmd_decode inverts it with the value budget V = min(2^24, 16 x body) charged before each array (-3), exact lane consumption (-1) and a placeholder-count check (-1); boom_json_struct_ppmd_encode accepts transforms 0x20 and boom_json_struct_ppmd_encode_best's default list appends chain|0x20 when the input carries an eligible integer array. Older libraries refuse a bit-5 frame with -2 (reserved bit), never a misread.",
+      "date": "2026-11-17",
+      "by": "ffi-dnsjp agent (0x29 INTLANE)"
+    },
+    {
+      "version": 13100,
+      "semver": "1.31.0",
+      "feature": "Flag 0x27 primed-payload floor (one min-payload rule for 0x27 and 0x28, user decision 2026-11-21): boom_json_ppmd_dict_decode refuses a dict-primed frame (dictId != 0) with a payload under 8 B as -3 before any dictionary restore; boom_json_ppmd_dict_encode returns -3 instead of emitting one. Cold frames (dictId 0) have no floor. Vectors: scripts/make-json-ppmd-floor-vectors.mjs; test: make test-json-ppmd-floor.",
+      "date": "2026-11-21",
+      "by": "ffi-dnsjp agent"
+    },
+    {
+      "version": 13200,
+      "semver": "1.32.0",
+      "feature": "Flag 0x29 primed-payload floor, the 0x27 / 0x28 rule (lead decision 2026-11-21: any dict-primed PPMd frame): boom_json_struct_ppmd_decode refuses a dict-primed frame (dictId != 0) with a payload under 8 B as -3 before any dictionary restore; boom_json_struct_ppmd_encode / _encode_best never emit one (the tournament skips it). Cold frames have no floor. Census before landing: no committed 0x29 fixture and no best frame over 4,094 real JSON files has a primed payload under 8 B. Vectors: scripts/make-json-ppmd-floor-vectors.mjs.",
+      "date": "2026-11-21",
+      "by": "ffi-dnsjp agent"
+    },
+    {
+      "version": 13300,
+      "semver": "1.33.0",
+      "feature": "Flag 0x28 record coders 3 (CM-HX v1 cold) and 4 (CM-HX v1 primed on a CM registry entry): boom_primed_text_decode / _dict_ids decode them byte-identically to the JS reference (docs/plans/ppt28-wire-registry.json). hashBits above the CM-HX cap (19) and coder 4 on a hashBits > 19 entry are -3; unknown / PPMd dictId -4; coder >= 5 stays -2. Encoder output unchanged (hx knob off by default).",
+      "date": "2026-11-21",
+      "by": "cmhx-cpp agent (0x28 CM-HX phase 2)"
+    },
+    {
+      "version": 13400,
+      "semver": "1.34.0",
+      "feature": "Flag 0x28 process-wide primed-model memory cap (shared contract with Rust/WASM): every primed snapshot (PPMd, CM v1, CM-HX) is charged its planned bytes before it is built; past the cap the record is refused -3 by name and the encoder skips that candidate. boom_primed_text_set_memory_cap / boom_primed_text_set_max_models / boom_primed_text_set_resident_hint / boom_primed_text_budget_stats; env BOOM_PRIMED_MODEL_BUDGET_MIB; default 384 MiB PROVISIONAL.",
+      "date": "2026-11-21",
+      "by": "cmhx-cpp agent (0x28 primed-model budget)"
+    },
+    {
+      "version": 13500,
+      "semver": "1.35.0",
+      "feature": "Flag 0x28 primed-model cap, RESIDENT accounting (lead decision 2026-11-21, option c): a PPMd working arena and a build transient are charged min(arena, resident_base + growth_per_byte x stream length) from the generated BOOM_PRIMED_ARENA_RESIDENT[]; CM workspaces / self-check copies stay in full. Added boom_primed_server_cap_bytes(type_mask, threads_per_process, max_stream_bytes).",
+      "date": "2026-11-21",
+      "by": "cmhx-cpp agent (0x28 primed-model budget)"
+    },
+    {
+      "version": 13600,
+      "semver": "1.36.0",
+      "feature": "boom_primed_server_cap_bytes2(type_mask, heavy_threads, heavy_max_stream, light_threads, light_max_stream): two thread classes ((m, n, s, 0, 0) == boom_primed_server_cap_bytes). Flag 0x28 PPMd arena estimate ENFORCED per symbol (ppmd7_snap_decode_ex / _encode_ex growth hook): arena use past the charge reserves the delta or stops with -3 by name; the charge is a high-water mark.",
+      "date": "2026-11-21",
+      "by": "cmhx-cpp agent (0x28 primed-model budget)"
+    },
+    {
+      "version": 13700,
+      "semver": "1.37.0",
+      "feature": "BOOM TINY frame DECODE (markers 0xA1/0xA2 = one 0x28 record, 0xA3/0xA4 = one 0x27 record; docs/plans/TINY-FRAME-2026-11-21.md): boom_tiny_info / boom_tiny_decode. Canonical length, n <= 8192, CRC-32 of the original, 1 B primed floor with the restore charged; 0xA0 / 0xA5-0xAF -2. No encoder emits TINY yet. (ffi numbers are assigned at merge time in landing order, lead rule 2026-11-22: TINY landed first, so it takes 13700.)",
+      "date": "2026-11-21",
+      "by": "loser-closure agent (TINY C++ decode)"
+    },
+    {
+      "version": 13800,
+      "semver": "1.38.0",
+      "feature": "boom_columnar_entropy_decode(data, len, out, cap, out_len): BOOM Columnar-E 0xC1/0xC9 decode (plugins/cpp/include/boom/columnar_entropy.hpp), byte-identical to the JS reference on pact/columnar-entropy-vectors; input-tied bounds (declared <= 256 x frame, arena <= 34110 + 1024 x frame, work <= 4096 x frame); 0 / -1 damaged / -2 not this format / -3 limit.",
+      "date": "2026-11-23",
+      "by": "COL-E agent (Columnar-E promotion)"
+    },
+    {
+      "version": 13900,
+      "semver": "1.39.0",
+      "feature": "ONE landing (assigned at merge, after TINY 13700; Col-E holds 13800): (a) Flags 0x27 / 0x29 join the process-wide primed-model memory budget (pre-release security item): snapshots (dict-primed and cold) charged before the build and trued after it, refunded when an evicted entry's last user drops it; every 0x27 / 0x29 PPMd decode and encode restores into the shared per-thread arena under the 0x28 ThreadCharge high-water, enforced per symbol via ppmd7_snap_decode_ex / _encode_ex (admission estimate = snapshot used bytes + 12 x order x stream length). Refusal = -3 by name; encoder candidates refused by the cap are skipped. Wire-neutral. (b) Flag 0x28 primed-model cap follow-ups: boom_primed_text_set_coders(mask) (process-wide encoder coder mask, default PPMd + CM v1; mask 1 = PPMd-only, prime() builds no CM model) and boom_primed_server_cap_bytes3(type_mask, flags CM 1 / HX 2, heavy_threads, heavy_max_stream, light_threads, light_max_stream) (HX counted only when enabled; per-thread LRU of at most 3 CM workspaces; all-zero threads = the shared part). And boom_primed_text_budget_skips(&ppmd, &cm, &hx): counts of encoder candidates skipped because the cap refused a charge. 13700 is allocated to the 0x27 / 0x29 budget work. (c) Flag 0x28 idle-snapshot EVICTION and decoder ADMISSION: refcounted snapshots evicted LRU-first when idle (census #306 rust != native); stream-boundary self-release; cross-thread reclaim of idle threads' arenas / CM workspaces; decoder rebuilds spend the fleet rebuild credit; boom_primed_text_set_admit_wait_ms(ms) (OPT-IN: library default 0 = fail fast; env BOOM_PRIMED_ADMIT_WAIT_MS) - with ms > 0 a decode may block up to that long under contention; boom_primed_text_admit_wait_ms() / boom_primed_text_admit_stats() read it back. Number assigned at merge in landing order. Also boom_primed_text_admit_wait_ms(), boom_primed_text_admit_stats() and the thread-local boom_primed_text_last_refusal(buf, cap).",
+      "date": "2026-11-24",
+      "by": "cmhx-cpp agent (0x28 budget unit + eviction / admission; 0x27 / 0x29 budget by ffi-dnsjp)"
+    }
+  ]
+}

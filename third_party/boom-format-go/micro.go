@@ -45,12 +45,18 @@ import (
 
 // BOOM Micro header bytes (compare the WHOLE byte; see the package comment).
 const (
-	MicroHeaderCoded  byte = 0xB1 // v1, arithmetic-coded body
-	MicroHeaderStored byte = 0xB9 // v1, stored body (payload verbatim)
+	MicroHeaderCoded   byte = 0xB1 // v1, arithmetic-coded body
+	MicroHeaderStored  byte = 0xB9 // v1, stored body (payload verbatim)
+	MicroHeaderCodedLz byte = 0xB2 // v2, infix-LZ coded body
 )
 
-// MicroVersion is the frame version this build implements.
+// MicroVersion is the (base) frame version this build implements. BOOM Micro v2
+// (infix-LZ, header 0xB2) is also decoded; see MicroVersionLz. v2 is inherited
+// through libboom_lz's boom_micro_decode, which accepts 0xB2 as of ffi 11000.
 const MicroVersion = 1
+
+// MicroVersionLz is the infix-LZ frame version (header byte 0xB2).
+const MicroVersionLz = 2
 
 // FormatMicro names BOOM Micro for the error types that report a format
 // (NativeRequiredError, ...).
@@ -180,9 +186,9 @@ func MicroHeaderName(b byte) string {
 	if stored {
 		body = "stored body"
 	}
-	if version != MicroVersion {
-		return fmt.Sprintf("BOOM Micro v%d (%s) - this build implements v%d only",
-			version, body, MicroVersion)
+	if version != MicroVersion && version != MicroVersionLz {
+		return fmt.Sprintf("BOOM Micro v%d (%s) - this build implements v%d and v%d only",
+			version, body, MicroVersion, MicroVersionLz)
 	}
 	return fmt.Sprintf("BOOM Micro v%d (%s)", version, body)
 }
@@ -196,7 +202,7 @@ func MicroHeaderName(b byte) string {
 // ('C' = 0x43) or any first byte of JSON (all < 0x80), so byte 0 alone
 // separates the families; it does not separate Micro from arbitrary binary.
 func IsMicroFrame(data []byte) bool {
-	return len(data) >= 5 && (data[0] == MicroHeaderCoded || data[0] == MicroHeaderStored)
+	return len(data) >= 5 && (data[0] == MicroHeaderCoded || data[0] == MicroHeaderCodedLz || data[0] == MicroHeaderStored)
 }
 
 // microDeclaredLength validates the frame header and returns the declared
@@ -213,10 +219,10 @@ func microDeclaredLength(data []byte) (int, error) {
 	if len(data) == 0 {
 		return 0, &MicroFormatError{Reason: "empty input"}
 	}
-	if data[0] != MicroHeaderCoded && data[0] != MicroHeaderStored {
+	if data[0] != MicroHeaderCoded && data[0] != MicroHeaderCodedLz && data[0] != MicroHeaderStored {
 		reason := "byte 0 is not a BOOM Micro header"
 		if MicroHeaderName(data[0]) != "" {
-			reason = "this build decodes v" + fmt.Sprint(MicroVersion) + " only (header bytes 0xB1 and 0xB9)"
+			reason = "this build decodes v1/v2 only (header bytes 0xB1, 0xB2 and 0xB9)"
 		}
 		return 0, &MicroFormatError{Byte: data[0], HasByte: true, Reason: reason}
 	}

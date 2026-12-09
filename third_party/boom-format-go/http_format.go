@@ -8,13 +8,14 @@
 //
 //	CM / CL (no BOOM header)      -> CSS Micro decode            -> bytes
 //	0xB1 / 0xB9 (no BOOM header)  -> BOOM Micro decode           -> bytes
+//	0xC1 / 0xC9 (no BOOM header)  -> BOOM Columnar-E decode      -> bytes
 //	                                 (ONLY under Content-Encoding: boom - see
 //	                                  decodeHTTPBody; one byte is not a magic)
 //	BOOM + 0x81                   -> streaming Text LZ decode    -> bytes
 //	BOOM v2 + 0x01, or 0x06       -> buffered Text LZ decode     -> bytes
 //	BOOM + 0x00, or v1 + 0x01     -> Binary Object decode        -> value
 //	BOOM + 0x16                   -> JSON LZ Turbo               -> (no Go decoder: error)
-//	BOOM + 0x25                   -> Quantum decompress          -> value (parsed JSON)
+//	BOOM + 0x25                   -> Quantum decompress          -> bytes (verbatim JSON text)
 //	BOOM + 0x26                   -> Quantum -> Binary Object    -> value
 //	anything else                 -> error naming the flag
 //
@@ -50,8 +51,19 @@ const (
 	FormatQuantumJSON      Format = "0x25"
 	FormatQuantumBOOM      Format = "0x26"
 	FormatStreamingLZ      Format = "0x81"
-	FormatCSSMicroCM       Format = "CSS-Micro-CM"
-	FormatCSSMicroCL       Format = "CSS-Micro-CL"
+	// FormatPpmdText is flag 0x1B at version 0x02: the PPMd Text wire (large
+	// JS/HTML, opt-in). DECODE ONLY and native-only - it is inverted by
+	// libboom_lz's PPMd decoder (boom_ppmd_text_decode_frame), which handles
+	// both method bytes (0x01 Ppmd8 var.I, 0x02 Ppmd7 var.H) internally, so
+	// the binding forwards the whole frame.
+	FormatPpmdText   Format = "0x1b"
+	FormatCSSMicroCM Format = "CSS-Micro-CM"
+	FormatCSSMicroCL Format = "CSS-Micro-CL"
+	// FormatBC7Lossless is the BOOMStorage BC7 lossless game-asset codec: a
+	// Quantum-native standalone-DDS payload (NO BOOM header; byte 0 = 0xD1,
+	// byte 1 = 0x70). Decoded only through the libboom_lz FFI
+	// (boom_bc7_decode_lossless); it is not an HTTP wire format.
+	FormatBC7Lossless Format = "BC7-lossless"
 )
 
 // IsBoom reports whether the format is a BOOM-encoded body (anything but plain).
@@ -102,6 +114,15 @@ func SniffFormat(body []byte) Format {
 		if body[5] == FlagTextLZ && body[4] == FormatVersion {
 			return FormatBinaryObjectDict
 		}
+		// JSON LZ Turbo ORs mode bits into the top three bits of byte 5, so the
+		// wire byte is 0x76 / 0x56 / 0x16, never a bare 0x16. Recognise it by
+		// the 5-bit base (flag & 0x1F == 0x16); nothing else in the flag set
+		// (0x00/0x01/0x06/0x25/0x26/0x81) shares that base, so the match is
+		// unambiguous. Without this a real Turbo frame sniffs as "0x76" and
+		// matches no case in DecodeBody.
+		if body[5]&0x1F == 0x16 {
+			return FormatJSONLZTurbo
+		}
 		return Format(fmt.Sprintf("0x%02x", body[5]))
 	}
 	// Checked LAST, deliberately: a body carrying the BOOM magic is never
@@ -111,6 +132,13 @@ func SniffFormat(body []byte) Format {
 	// 0xB2 is a FUTURE version and must not sniff as v1 (micro.go).
 	if IsMicroFrame(body) {
 		return FormatMicro
+	}
+	// BOOM Columnar-E: the same one-byte, context-gated sniff as Micro, and the
+	// same WHOLE-byte rule - 0xC1/0xC9 only. 0xC0 (reserved) and 0xC2..0xCF
+	// (future versions) are NOT sniffed as Columnar-E; under Content-Encoding:
+	// boom decodeHTTPBody refuses them by name (ColumnarEntropyHeaderName).
+	if IsColumnarEntropyFrame(body) {
+		return FormatColumnarEntropy
 	}
 	return FormatPlain
 }
@@ -271,8 +299,30 @@ func DecodeBody(body []byte) (DecodedBody, error) {
 		}
 		return DecodedBody{Format: format, Bytes: out}, nil
 
+	case FormatColumnarEntropy:
+		// Columnar-E recovers minified JSON TEXT, returned verbatim and shaped
+		// by the Content-Type like Micro - never parsed and re-serialised. As
+		// for Micro, reaching this case means the caller framed the body as
+		// BOOM (Content-Encoding: boom, or an explicit DecodeBody call). The
+		// pure-Go build refuses it by name (needs libboom_lz >= 13800).
+		out, err := ColumnarEntropyDecode(body)
+		if err != nil {
+			return DecodedBody{Format: format}, fmt.Errorf("%s: %w", ColumnarEntropyHeaderName(body[0]), err)
+		}
+		return DecodedBody{Format: format, Bytes: out}, nil
+
 	case FormatStreamingLZ:
 		out, err := TextDecodeStreamingNative(body)
+		if err != nil {
+			return DecodedBody{Format: format}, err
+		}
+		return DecodedBody{Format: format, Bytes: out}, nil
+
+	case FormatPpmdText:
+		// PPMd Text (flag 0x1B) recovers the original text bytes. Native-only:
+		// there is no pure-Go PPMd decoder, so a non-CGO build returns a
+		// *NativeRequiredError naming the format rather than raw bytes.
+		out, err := PpmdTextDecodeNative(body)
 		if err != nil {
 			return DecodedBody{Format: format}, err
 		}
@@ -285,10 +335,24 @@ func DecodeBody(body []byte) (DecodedBody, error) {
 		}
 		return DecodedBody{Format: format, Bytes: out}, nil
 
-	case FormatBinaryObject, FormatBinaryObjectDict, FormatQuantumJSON, FormatQuantumBOOM:
+	case FormatQuantumJSON:
+		// 0x25 recovers the ORIGINAL JSON TEXT, so it yields BYTES and is shaped
+		// by the Content-Type exactly like Micro and the text formats - never
+		// decoded to a value and re-serialised. Decode(body) would hand back a
+		// parsed map, which shapeBody then re-marshals under octet-stream, and
+		// Go reorders object keys on re-marshal: that was the WRONG-VALUE this
+		// surface caught against pact/conformance/fixtures/quantum_json.expected
+		// (the recovered JSON is byte-compared, not re-rendered).
+		out, err := QuantumJSONBytes(body)
+		if err != nil {
+			return DecodedBody{Format: format}, fmt.Errorf("boom: %s decode failed: %w", format, err)
+		}
+		return DecodedBody{Format: format, Bytes: out}, nil
+
+	case FormatBinaryObject, FormatBinaryObjectDict, FormatQuantumBOOM:
 		// Decode handles 0x00 and the v1 0x01 dictionary form directly, and
-		// 0x25/0x26 through the pure-Go Quantum decompressor (0x25 yields the
-		// parsed JSON value).
+		// 0x26 through the pure-Go Quantum decompressor (unwraps to a Binary
+		// Object value tree).
 		v, err := Decode(body)
 		if err != nil {
 			return DecodedBody{Format: format}, fmt.Errorf("boom: %s decode failed: %w", format, err)
@@ -296,7 +360,54 @@ func DecodeBody(body []byte) (DecodedBody, error) {
 		return DecodedBody{Format: format, Value: v, IsValue: true}, nil
 
 	case FormatJSONLZTurbo:
-		return DecodedBody{Format: format}, &UnsupportedFormatError{Format: format, Reason: "JSON LZ Turbo has no Go decoder"}
+		// 0x16 (wire 0x76/0x56) recovers the ORIGINAL JSON TEXT through
+		// libboom_lz (boom_json_lz_turbo_decode). It yields BYTES, shaped by the
+		// Content-Type exactly like Micro and the text formats, and is NEVER
+		// decoded to a value and re-serialised: Go reorders object keys and
+		// truncates large integers on re-marshal. The stub build (no CGO) returns
+		// a *NativeRequiredError naming the format - never a silent pass-through.
+		out, err := JSONLZTurboDecodeNative(body)
+		if err != nil {
+			return DecodedBody{Format: format}, fmt.Errorf("boom: %s decode failed: %w", format, err)
+		}
+		return DecodedBody{Format: format, Bytes: out}, nil
+
+	case FormatJSONPpmdDict:
+		// 0x27 dict-primed PPMd recovers the ORIGINAL JSON bytes through
+		// libboom_lz (ffi >= 11100). Version-qualified HERE because SniffFormat
+		// renders byte 5 alone: a (1,0x27) body is not this format.
+		if body[4] != 0x02 {
+			return DecodedBody{Format: format}, &UnsupportedFormatError{Format: format, Reason: "flag 0x27 is defined only for version 0x02"}
+		}
+		out, err := JSONPpmdDictDecodeNative(body)
+		if err != nil {
+			return DecodedBody{Format: format}, fmt.Errorf("boom: %s decode failed: %w", format, err)
+		}
+		return DecodedBody{Format: format, Bytes: out}, nil
+
+	case FormatPrimedText:
+		// 0x28 primed PPMd text (web HTML/CSS/JS/XML) recovers the ORIGINAL
+		// bytes through libboom_lz (ffi >= 11400) against registry dictionaries
+		// verified by sha256. PrimedTextDecodeNative re-checks the version byte
+		// and names "flag 0x28" + its rc in every refusal.
+		out, err := PrimedTextDecodeNative(body)
+		if err != nil {
+			return DecodedBody{Format: format}, fmt.Errorf("boom: %s decode failed: %w", format, err)
+		}
+		return DecodedBody{Format: format, Bytes: out}, nil
+
+	case FormatJSONStructPpmd:
+		// 0x29 structural PPMd recovers the ORIGINAL body BYTES (whitespace and
+		// key order included, CRC32-checked) through libboom_lz ffi >= 11200, so
+		// it yields BYTES like Turbo and the text formats - never re-rendered.
+		// JSONStructPpmdDecodeNative re-checks the VERSION byte (SniffFormat
+		// renders byte 5 alone) and names "flag 0x29" in every refusal; the stub
+		// build returns a named error.
+		out, err := JSONStructPpmdDecodeNative(body)
+		if err != nil {
+			return DecodedBody{Format: format}, fmt.Errorf("boom: %s decode failed: %w", format, err)
+		}
+		return DecodedBody{Format: format, Bytes: out}, nil
 
 	default:
 		return DecodedBody{Format: format}, &UnsupportedFormatError{Format: format, Reason: "unknown BOOM flag"}
@@ -377,7 +488,8 @@ func decodeHTTPBody(contentEncoding, contentType string, body []byte) (decoded D
 	// DOWNGRADED to plain and the body passes through byte-for-byte, unreported
 	// as BOOM (spec 3.6). Decoding on the byte alone corrupts arbitrary binary
 	// downloads - far worse than having no Micro support.
-	if format == FormatMicro && ce != "boom" {
+	// BOOM Columnar-E (0xC1/0xC9) is gated identically: one byte of evidence.
+	if (format == FormatMicro || format == FormatColumnarEntropy) && ce != "boom" {
 		format = FormatPlain
 		decoded := DecodedBody{Format: FormatPlain, Bytes: body}
 		if ce != "" {
@@ -406,6 +518,12 @@ func decodeHTTPBody(contentEncoding, contentType string, body []byte) (decoded D
 			// Matching on (b0 & 0xF0) would instead DECODE 0xB2 as v1, which
 			// is the conformance violation this branch exists to prevent.
 			if name := MicroHeaderName(body[0]); name != "" {
+				return DecodedBody{Format: format, Bytes: body}, nil, false,
+					fmt.Errorf("%w (first byte 0x%02x is %s)", ErrEncodingMismatch, body[0], name)
+			}
+			// Same for the Columnar-E range: 0xC0 is reserved, 0xC2..0xCF are
+			// future versions. Refused by NAME, never decoded as v1.
+			if name := ColumnarEntropyHeaderName(body[0]); name != "" {
 				return DecodedBody{Format: format, Bytes: body}, nil, false,
 					fmt.Errorf("%w (first byte 0x%02x is %s)", ErrEncodingMismatch, body[0], name)
 			}

@@ -16,6 +16,7 @@ package boomrouting
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -23,6 +24,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // ---------------------------------------------------------------------------
@@ -35,6 +37,22 @@ type vectorFile struct {
 	AvailableSets map[string][]string `json:"availableSets"`
 	Coverage      []string            `json:"coverage"`
 	Vectors       []vector            `json:"vectors"`
+	Classify      []classifyVector    `json:"classifyVectors"`
+}
+
+// classifyVector: (body bytes, Content-Type) -> Probe's shape / looksMinified / size.
+type classifyVector struct {
+	ID     string `json:"id"`
+	Covers string `json:"covers"`
+	Input  struct {
+		ContentType *string `json:"contentType"`
+		BodyHex     string  `json:"bodyHex"`
+	} `json:"input"`
+	Expect struct {
+		Shape         string `json:"shape"`
+		LooksMinified bool   `json:"looksMinified"`
+		Size          int64  `json:"size"`
+	} `json:"expect"`
 }
 
 type vector struct {
@@ -46,6 +64,7 @@ type vector struct {
 			Shape         string `json:"shape"`
 			Exactness     string `json:"exactness"`
 			LooksMinified bool   `json:"looksMinified"`
+			StreamedBody  bool   `json:"streamedBody"`
 		} `json:"features"`
 		Available string `json:"available"`
 		Profile   string `json:"profile"`
@@ -230,6 +249,7 @@ func TestRoutingVectors(t *testing.T) {
 				Shape:         Shape(v.Input.Features.Shape),
 				Exactness:     Exactness(v.Input.Features.Exactness),
 				LooksMinified: v.Input.Features.LooksMinified,
+				StreamedBody:  v.Input.Features.StreamedBody,
 			}
 			got := Route(features, available, Profile(v.Input.Profile))
 
@@ -280,6 +300,70 @@ func TestRoutingVectors(t *testing.T) {
 					len(got.Candidates), got.Decline)
 			}
 		})
+	}
+}
+
+// TestClassifyVectors runs Probe over the shared CLASSIFY vectors: real (derived)
+// bytes + Content-Type -> shape. They pin ClassifyShape and ValidUTF8 to the JS
+// reference, which the feature->decision vectors cannot.
+func TestClassifyVectors(t *testing.T) {
+	vf := loadVectors(t)
+	if len(vf.Classify) < 18 {
+		t.Fatalf("routing-vectors.json has %d classify vectors; 18 were generated on 2026-11-17", len(vf.Classify))
+	}
+	for _, v := range vf.Classify {
+		v := v
+		t.Run(v.ID+"/"+strings.ReplaceAll(v.Covers, "/", "|"), func(t *testing.T) {
+			body, err := hex.DecodeString(v.Input.BodyHex)
+			if err != nil {
+				t.Fatalf("bodyHex: %v", err)
+			}
+			ct := ""
+			if v.Input.ContentType != nil {
+				ct = *v.Input.ContentType
+			}
+			f := Probe(body, ct, ByteExact)
+			if string(f.Shape) != v.Expect.Shape || f.LooksMinified != v.Expect.LooksMinified || f.Size != v.Expect.Size {
+				t.Errorf("Probe = {%s, minified %v, %d B}, want {%s, minified %v, %d B}",
+					f.Shape, f.LooksMinified, f.Size, v.Expect.Shape, v.Expect.LooksMinified, v.Expect.Size)
+			}
+			// The port's validator must agree with the standard library's definition too.
+			if ValidUTF8(body) != utf8.Valid(body) {
+				t.Errorf("ValidUTF8 = %v, utf8.Valid = %v", ValidUTF8(body), utf8.Valid(body))
+			}
+		})
+	}
+}
+
+// json-octets (2026-11-17): the rules its rows obey, stated so a table edit that
+// breaks one fails with the rule's name rather than only as a vector diff.
+func TestJSONOctetsRows(t *testing.T) {
+	var withRow []string
+	for _, b := range Bands() {
+		if _, ok := b.Rows[ShapeJson_octets]; ok {
+			withRow = append(withRow, b.ID)
+		}
+	}
+	if strings.Join(withRow, ",") != "sub-rans,streamed" {
+		t.Fatalf("json-octets rows in %v, want sub-rans and streamed only (no buffered row: 0x27 won 1/4 there)", withRow)
+	}
+	all := map[Engine]bool{}
+	for e := range engineSpecs {
+		all[e] = true
+	}
+	for _, p := range []Profile{ProfileInteractive, ProfileBatch} {
+		for _, size := range []int64{2048, 5000, 10239} {
+			d := Route(Features{Size: size, Shape: ShapeJson_octets, Exactness: ByteExact}, all, p)
+			if len(d.Candidates) != 0 || d.Decline != DeclineBelowMinLength || d.Row != "" {
+				t.Errorf("%d B json-octets %s: row %q decline %q, %d candidate(s); want no row, below-min-length",
+					size, p, d.Row, d.Decline, len(d.Candidates))
+			}
+		}
+	}
+	spec, ok := EngineSpecFor(Json_ppmd_dict)
+	if !ok || spec.Kind != KindOctets || spec.Streamable || len(spec.Profiles) != 1 || spec.Profiles[0] != ProfileBatch ||
+		len(spec.Shapes) != 1 || spec.Shapes[0] != ShapeJson_octets {
+		t.Errorf("json-ppmd-dict spec = %+v, want octets, batch-only, not streamable, json-octets only", spec)
 	}
 }
 

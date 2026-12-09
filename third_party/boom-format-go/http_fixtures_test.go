@@ -282,13 +282,23 @@ func TestDecodeHTTPResponseErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("JSON LZ Turbo has no Go decoder", func(t *testing.T) {
+	// Stale since 55cff3b1 routed 0x16 to boom_json_lz_turbo_decode: Go DOES decode Turbo
+	// now, through libboom_lz. The contract this pins is the one that matters for a body
+	// that cannot be decoded here - a NAMED refusal, never bytes: the pure-Go build says
+	// the native library is required (naming 0x16); a native build refuses this forged
+	// frame (a Binary Object tree under a Turbo header) as a decode error naming 0x16.
+	t.Run("JSON LZ Turbo is refused by name when undecodable", func(t *testing.T) {
 		bad := append([]byte(nil), raw00...)
 		bad[4], bad[5] = 0x02, 0x16
-		_, err := DecodeHTTPResponse("boom", "application/json", bad)
-		var ufe *UnsupportedFormatError
-		if !errors.As(err, &ufe) || ufe.Format != FormatJSONLZTurbo {
-			t.Fatalf("want *UnsupportedFormatError{0x16}, got %v", err)
+		res, err := DecodeHTTPResponse("boom", "application/json", bad)
+		if err == nil {
+			t.Fatalf("forged 0x16 frame decoded to %+v", res)
+		}
+		if !NativeAvailable() && !errors.Is(err, ErrNativeRequired) {
+			t.Fatalf("pure-Go build: want ErrNativeRequired for 0x16, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "0x16") {
+			t.Fatalf("refusal does not name 0x16: %v", err)
 		}
 	})
 

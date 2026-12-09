@@ -1,0 +1,17 @@
+# Mutant: a byte-less (removed / private) 0x27 registry entry falls back to an EMPTY dictionary and decodes cold.
+# The refusal tests must go red (lead 2026-11-24: a substituted dictionary is a silent misread).
+# expect-fail: TestPpmdDictRefuseVector0x27|TestPpmdDictRefuseVector0x29|TestPpmdDictRefuseByteless|json_ppmd_dict_refuse_test
+# mutant-args: go 1.25
+diff --git a/plugins/go/json_ppmd_dict.go b/plugins/go/json_ppmd_dict.go
+--- a/plugins/go/json_ppmd_dict.go
++++ b/plugins/go/json_ppmd_dict.go
+@@ -229,6 +229,9 @@
+ 		if e.Index != dictID {
+ 			continue
+ 		}
++		if e.BytesBase64 == "" {
++			return []byte{}, nil // MUTANT: a byte-less entry falls back to an empty (cold) dictionary
++		}
+ 		if e.Removed != nil {
+ 			reason := e.Removed.Reason
+ 			if k := strings.IndexByte(reason, ':'); k >= 0 {

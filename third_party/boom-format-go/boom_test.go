@@ -2,6 +2,7 @@ package boom
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"testing"
 )
@@ -150,7 +151,7 @@ func TestStringInterning(t *testing.T) {
 func TestMagicValidation(t *testing.T) {
 	invalidData := []byte{0x00, 0x00, 0x00, 0x00, 0x01, 0x00}
 	_, err := Decode(invalidData)
-	if err != ErrInvalidMagic {
+	if !errors.Is(err, ErrInvalidMagic) {
 		t.Errorf("expected ErrInvalidMagic, got %v", err)
 	}
 }
@@ -158,7 +159,7 @@ func TestMagicValidation(t *testing.T) {
 func TestBufferTooShort(t *testing.T) {
 	shortData := []byte{0x42, 0x4F}
 	_, err := Decode(shortData)
-	if err != ErrBufferTooShort {
+	if !errors.Is(err, ErrBufferTooShort) {
 		t.Errorf("expected ErrBufferTooShort, got %v", err)
 	}
 }
@@ -611,7 +612,7 @@ func TestDecodeInvalidVersion(t *testing.T) {
 	// Valid magic, but invalid version
 	data := []byte{0x42, 0x4F, 0x4F, 0x4D, 0x99, 0x00}
 	_, err := Decode(data)
-	if err != ErrInvalidVersion {
+	if !errors.Is(err, ErrInvalidVersion) {
 		t.Errorf("expected ErrInvalidVersion, got %v", err)
 	}
 }
@@ -651,7 +652,7 @@ func TestDecodeBufferOverflows(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := Decode(tt.data)
-			if err != ErrBufferTooShort {
+			if !errors.Is(err, ErrBufferTooShort) {
 				t.Errorf("expected ErrBufferTooShort, got %v", err)
 			}
 		})
@@ -663,7 +664,7 @@ func TestDecodeInvalidStringRef(t *testing.T) {
 	// Header + TypeRef + varint(10) - reference to index 10 which doesn't exist
 	data := []byte{0x42, 0x4F, 0x4F, 0x4D, 0x01, 0x00, TypeRef, 0x0A}
 	_, err := Decode(data)
-	if err != ErrInvalidRef {
+	if !errors.Is(err, ErrInvalidRef) {
 		t.Errorf("expected ErrInvalidRef, got %v", err)
 	}
 }
@@ -683,7 +684,7 @@ func TestMaxDepthExceeded(t *testing.T) {
 	}
 
 	_, err := encoder.Encode(nested)
-	if err != ErrMaxDepthReached {
+	if !errors.Is(err, ErrMaxDepthReached) {
 		t.Errorf("expected ErrMaxDepthReached, got %v", err)
 	}
 }
@@ -702,7 +703,7 @@ func TestMaxDepthExceededObject(t *testing.T) {
 	}
 
 	_, err := encoder.Encode(nested)
-	if err != ErrMaxDepthReached {
+	if !errors.Is(err, ErrMaxDepthReached) {
 		t.Errorf("expected ErrMaxDepthReached, got %v", err)
 	}
 }
@@ -722,7 +723,7 @@ func TestDecodeMaxDepthExceeded(t *testing.T) {
 	// Then try to decode with low depth limit
 	lowDepthDecoder := NewDecoderWithOptions(Options{MaxDepth: 3, EnableIntern: true})
 	_, err = lowDepthDecoder.Decode(encoded)
-	if err != ErrMaxDepthReached {
+	if !errors.Is(err, ErrMaxDepthReached) {
 		t.Errorf("expected ErrMaxDepthReached, got %v", err)
 	}
 }
@@ -1305,7 +1306,7 @@ func TestPackedBoolArrayTruncated(t *testing.T) {
 	// Create valid header + packed bool marker + length but truncated data
 	data := []byte{0x42, 0x4F, 0x4F, 0x4D, 0x01, 0x00, TypePackedBool, 0x10} // length=16 but no data
 	_, err := Decode(data)
-	if err != ErrBufferTooShort {
+	if !errors.Is(err, ErrBufferTooShort) {
 		t.Errorf("expected ErrBufferTooShort, got %v", err)
 	}
 }
@@ -1313,7 +1314,7 @@ func TestPackedBoolArrayTruncated(t *testing.T) {
 func TestPackedInt8ArrayTruncated(t *testing.T) {
 	data := []byte{0x42, 0x4F, 0x4F, 0x4D, 0x01, 0x00, TypePackedInt8, 0x10} // length=16 but no data
 	_, err := Decode(data)
-	if err != ErrBufferTooShort {
+	if !errors.Is(err, ErrBufferTooShort) {
 		t.Errorf("expected ErrBufferTooShort, got %v", err)
 	}
 }
@@ -1321,7 +1322,7 @@ func TestPackedInt8ArrayTruncated(t *testing.T) {
 func TestPackedInt16ArrayTruncated(t *testing.T) {
 	data := []byte{0x42, 0x4F, 0x4F, 0x4D, 0x01, 0x00, TypePackedInt16, 0x10} // length=16 but no data
 	_, err := Decode(data)
-	if err != ErrBufferTooShort {
+	if !errors.Is(err, ErrBufferTooShort) {
 		t.Errorf("expected ErrBufferTooShort, got %v", err)
 	}
 }
@@ -1329,7 +1330,7 @@ func TestPackedInt16ArrayTruncated(t *testing.T) {
 func TestPackedInt32ArrayTruncated(t *testing.T) {
 	data := []byte{0x42, 0x4F, 0x4F, 0x4D, 0x01, 0x00, TypePackedInt32, 0x10} // length=16 but no data
 	_, err := Decode(data)
-	if err != ErrBufferTooShort {
+	if !errors.Is(err, ErrBufferTooShort) {
 		t.Errorf("expected ErrBufferTooShort, got %v", err)
 	}
 }
@@ -1337,7 +1338,7 @@ func TestPackedInt32ArrayTruncated(t *testing.T) {
 func TestPackedFloat32ArrayTruncated(t *testing.T) {
 	data := []byte{0x42, 0x4F, 0x4F, 0x4D, 0x01, 0x00, TypePackedFloat32, 0x10} // length=16 but no data
 	_, err := Decode(data)
-	if err != ErrBufferTooShort {
+	if !errors.Is(err, ErrBufferTooShort) {
 		t.Errorf("expected ErrBufferTooShort, got %v", err)
 	}
 }
@@ -1345,7 +1346,7 @@ func TestPackedFloat32ArrayTruncated(t *testing.T) {
 func TestPackedFloat64ArrayTruncated(t *testing.T) {
 	data := []byte{0x42, 0x4F, 0x4F, 0x4D, 0x01, 0x00, TypePackedFloat64, 0x10} // length=16 but no data
 	_, err := Decode(data)
-	if err != ErrBufferTooShort {
+	if !errors.Is(err, ErrBufferTooShort) {
 		t.Errorf("expected ErrBufferTooShort, got %v", err)
 	}
 }
@@ -1395,7 +1396,7 @@ func TestVarintTruncated(t *testing.T) {
 	// Header + TypeVarint + incomplete varint (continuation bit set but no more bytes)
 	data := []byte{0x42, 0x4F, 0x4F, 0x4D, 0x01, 0x00, TypeVarint, 0x80}
 	_, err := Decode(data)
-	if err != ErrBufferTooShort {
+	if !errors.Is(err, ErrBufferTooShort) {
 		t.Errorf("expected ErrBufferTooShort, got %v", err)
 	}
 }

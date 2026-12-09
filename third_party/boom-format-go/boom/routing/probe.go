@@ -86,6 +86,80 @@ func HasBoomMagic(body []byte) bool {
 		body[0] == 0x42 && body[1] == 0x4f && body[2] == 0x4f && body[3] == 0x4d
 }
 
+// isJSONStart reports whether b can begin a JSON document: { [ " - 0-9 t f n.
+func isJSONStart(first int) bool {
+	return first == byteLBRACE ||
+		first == byteLBRACKET ||
+		first == byteQUOTE ||
+		first == byteMINUS ||
+		(first >= 0x30 && first <= 0x39) ||
+		first == 0x74 || // t: true
+		first == 0x66 || // f: false
+		first == 0x6e //   n: null
+}
+
+// HasUTF8BOM reports whether the body starts with the UTF-8 byte-order mark EF BB BF.
+func HasUTF8BOM(body []byte) bool {
+	return len(body) >= 3 && body[0] == 0xef && body[1] == 0xbb && body[2] == 0xbf
+}
+
+// ValidUTF8 is a strict, linear UTF-8 validator (Unicode Table 3-7): it rejects
+// overlong forms, UTF-16 surrogates encoded as UTF-8 (CESU-8), code points above
+// U+10FFFF, stray continuation bytes and truncated sequences. It is a byte-for-byte
+// port of isValidUtf8 in src/routing/probe.ts and valid_utf8 in routing.hpp rather
+// than a call to unicode/utf8.Valid, so that the three ports are visibly the same
+// function; the shared classify vectors pin that they agree (and utf8.Valid
+// implements the same definition).
+func ValidUTF8(body []byte) bool {
+	n := len(body)
+	i := 0
+	for i < n {
+		c := body[i]
+		switch {
+		case c < 0x80:
+			i++
+		case c >= 0xc2 && c <= 0xdf:
+			if i+1 >= n || body[i+1]&0xc0 != 0x80 {
+				return false
+			}
+			i += 2
+		case c >= 0xe0 && c <= 0xef:
+			if i+2 >= n {
+				return false
+			}
+			lo, hi := byte(0x80), byte(0xbf)
+			if c == 0xe0 {
+				lo = 0xa0 // no overlongs
+			}
+			if c == 0xed {
+				hi = 0x9f // no surrogates
+			}
+			if c1 := body[i+1]; c1 < lo || c1 > hi || body[i+2]&0xc0 != 0x80 {
+				return false
+			}
+			i += 3
+		case c >= 0xf0 && c <= 0xf4:
+			if i+3 >= n {
+				return false
+			}
+			lo, hi := byte(0x80), byte(0xbf)
+			if c == 0xf0 {
+				lo = 0x90 // no overlongs
+			}
+			if c == 0xf4 {
+				hi = 0x8f // nothing above U+10FFFF
+			}
+			if c1 := body[i+1]; c1 < lo || c1 > hi || body[i+2]&0xc0 != 0x80 || body[i+3]&0xc0 != 0x80 {
+				return false
+			}
+			i += 4
+		default:
+			return false // 80..C1 as a lead byte, or F5..FF
+		}
+	}
+	return true
+}
+
 // ClassifyShape classifies the body.
 //
 // A Content-Type is a CLAIM; the first byte is EVIDENCE, and where they
@@ -94,6 +168,16 @@ func HasBoomMagic(body []byte) bool {
 // encode. The reverse -- a JSON body mislabelled `text/plain` -- stays ShapeText
 // on purpose: Content-Type is what the client will dispatch on, and a shape the
 // client cannot guess is not a shape we may encode to.
+//
+// ORDER OF CHECKS (identical to classifyShape in src/routing/probe.ts, which
+// states the reasons; pinned by the shared classify vectors):
+//
+//  1. BOOM magic -> ShapeBoom_binary; 2. no Content-Type -> ShapeOpaque;
+//  3. Content-Type claims JSON: skip ONE leading UTF-8 BOM; a first non-space
+//     byte (after it) that is not a JSON start -> ShapeText; a BOM ->
+//     ShapeJson_octets; a body that is not valid UTF-8 -> ShapeJson_octets;
+//     otherwise ShapeJson;
+//  4. Content-Type claims text -> ShapeText; 5. otherwise ShapeOpaque.
 //
 // A nil textTypes means DefaultTextTypes. A non-nil EMPTY slice means "no text
 // types are eligible", which is a different instruction and is honoured.
@@ -108,21 +192,19 @@ func ClassifyShape(body []byte, contentType string, textTypes []string) Shape {
 	if bare == "" {
 		return ShapeOpaque
 	}
-	first := FirstNonSpaceByte(body)
 	if claimsJSON(bare) {
-		// A JSON document's first byte is one of { [ " - 0-9 t f n.
-		jsonStart := first == byteLBRACE ||
-			first == byteLBRACKET ||
-			first == byteQUOTE ||
-			first == byteMINUS ||
-			(first >= 0x30 && first <= 0x39) ||
-			first == 0x74 || // t: true
-			first == 0x66 || // f: false
-			first == 0x6e //   n: null
-		if jsonStart {
-			return ShapeJson
+		bom := HasUTF8BOM(body)
+		rest := body
+		if bom {
+			rest = body[3:]
 		}
-		return ShapeText
+		if !isJSONStart(FirstNonSpaceByte(rest)) {
+			return ShapeText
+		}
+		if bom || !ValidUTF8(body) {
+			return ShapeJson_octets
+		}
+		return ShapeJson
 	}
 	if claimsText(bare, textTypes) {
 		return ShapeText

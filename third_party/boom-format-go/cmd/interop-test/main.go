@@ -7,7 +7,7 @@
 // at offset 6. Branching on byte 5 alone is a bug in either direction.
 //
 // Binary Object formats print JSON. Text LZ / Stored Text / Streaming LZ /
-// CSS Micro / BOOM Micro print the ORIGINAL BYTES verbatim - never
+// CSS Micro / BOOM Micro / BOOM Columnar-E print the ORIGINAL BYTES verbatim - never
 // JSON-stringified, never with an added newline. Before 2026-08-31 this CLI handed every payload to
 // boom.Decode and json.Marshal'ed the result, so a Text LZ payload came out as
 // a JSON string literal (14,482 bytes of escaped CSS against a 14,465-byte
@@ -117,6 +117,74 @@ func dispatch(data []byte) {
 			}
 			writeRaw(out)
 
+		case v == 0x02 && f == 0x27:
+			// Dict-primed PPMd large JSON. The frame carries a varint dictId
+			// (0 = cold) + a varint declared length, then a Ppmd7 var.H stream;
+			// the preset dictionary is NEVER on the wire. The decoded bytes ARE
+			// the original JSON document, so they go out VERBATIM like Text LZ
+			// and Turbo. Needs libboom_lz (ffi >= 11100); the stub build returns
+			// a named error. An unknown dictId is refused BY NAME in
+			// json_ppmd_dict.go, never substituted or misread.
+			out, err := boom.JSONPpmdDictDecodeNative(data)
+			if err != nil {
+				fail(exitUnsupported, "dict-primed PPMd (version 0x%02x flag 0x%02x) is not decodable by the %s implementation: %v",
+					v, f, langName, err)
+			}
+			writeRaw(out)
+
+		case v == 0x02 && f == 0x28:
+			// Primed PPMd text (web HTML/CSS/JS/XML; PPMd and CM coders, layouts
+			// 1/2/3). Stream records name registry dictIds whose blobs are verified
+			// by sha256 before registration; the ORIGINAL bytes go out VERBATIM.
+			// Needs libboom_lz ffi >= 11400 (stub build = named error).
+			out, err := boom.PrimedTextDecodeNative(data)
+			if err != nil {
+				fail(exitUnsupported, "primed PPMd text (version 0x%02x flag 0x%02x) is not decodable by the %s implementation: %v",
+					v, f, langName, err)
+			}
+			writeRaw(out)
+
+		case v == 0x02 && f == 0x29:
+			// Structural PPMd large JSON (flag 0x29): 0x27's dict-primed Ppmd7
+			// stage behind invertible DEDUP / SPLIT transforms. Decodes to the
+			// ORIGINAL body bytes (whitespace included), CRC32-checked, so they go
+			// out VERBATIM. Needs libboom_lz ffi >= 11200 (stub build = named
+			// error). The C decoder charges the amplification bound before any
+			// allocation and per back-reference copy; a bomb is a named refusal.
+			out, err := boom.JSONStructPpmdDecodeNative(data)
+			if err != nil {
+				fail(exitUnsupported, "structural PPMd (version 0x%02x flag 0x%02x) is not decodable by the %s implementation: %v",
+					v, f, langName, err)
+			}
+			writeRaw(out)
+
+		case v == 0x02 && f&0x1F == 0x16:
+			// JSON LZ Turbo. The encoder ORs mode bits into the top three bits
+			// of byte 5, so the wire flag is 0x76 / 0x56 / 0x16; mask the 5-bit
+			// base to recognise it. The decompressed bytes ARE the original JSON
+			// document, so they go out VERBATIM - like the Text LZ and Quantum
+			// JSON branches, and like JS/Rust/C++. Re-marshalling would reorder
+			// keys and truncate large integers. Needs libboom_lz (no pure-Go
+			// Turbo decoder); the stub build returns a *NativeRequiredError.
+			out, err := boom.JSONLZTurboDecodeNative(data)
+			if err != nil {
+				fail(exitUnsupported, "%s (version 0x%02x flag 0x%02x) is not decodable by the %s implementation: %v",
+					boom.FlagDescription(f), v, f, langName, err)
+			}
+			writeRaw(out)
+
+		case v == 0x02 && f == 0x1B:
+			// PPMd Text. Native-only and params-agnostic: the binding forwards
+			// the whole frame and the library dispatches on the method byte
+			// (0x01 var.I / 0x02 var.H). The recovered bytes ARE the original
+			// text, so they go out verbatim like Text LZ and Streaming LZ.
+			out, err := boom.PpmdTextDecodeNative(data)
+			if err != nil {
+				fail(exitDecodeError, "%s (version 0x%02x flag 0x%02x) decode failed: %v",
+					boom.FlagDescription(f), v, f, err)
+			}
+			writeRaw(out)
+
 		case v == 0x01 && f == 0x25:
 			// Quantum JSON. The decompressed bytes ARE the original JSON
 			// document, so they go out VERBATIM - exactly like the Text LZ and
@@ -197,13 +265,37 @@ func dispatch(data []byte) {
 		return
 	}
 
-	// 4. Not BOOM at all.
+	// 4. BOOM Columnar-E. WHOLE-byte rule again: only 0xC1 (range-coded) and
+	//    0xC9 (stored) are v1. 0xC0 (reserved) and 0xC2..0xCF (future versions)
+	//    reach ColumnarEntropyDecode too, which refuses them BY NAME - they are
+	//    never decoded as v1 and never fall through to "not BOOM".
+	if len(data) >= 1 && data[0] >= 0xC0 && data[0] <= 0xCF {
+		out, err := boom.ColumnarEntropyDecode(data)
+		if err != nil {
+			// A reserved/future header or a build without libboom_lz >= 13800 is
+			// "not supported here"; a damaged or limit-breaking v1 frame is a
+			// decode failure. Neither ever prints bytes.
+			var format *boom.ColumnarEntropyFormatError
+			if errors.As(err, &format) || errors.Is(err, boom.ErrNativeRequired) {
+				fail(exitUnsupported,
+					"BOOM Columnar-E frame (first byte 0x%02x, no BOOM version/flag envelope) is not supported by the %s implementation: %v",
+					data[0], langName, err)
+			}
+			fail(exitDecodeError,
+				"BOOM Columnar-E frame (first byte 0x%02x, %s) decode failed: %v",
+				data[0], boom.ColumnarEntropyHeaderName(data[0]), err)
+		}
+		writeRaw(out)
+		return
+	}
+
+	// 5. Not BOOM at all.
 	first := byte(0)
 	if len(data) > 0 {
 		first = data[0]
 	}
 	fail(exitDecodeError,
-		"not a BOOM payload: first byte 0x%02x is neither the \"BOOM\" magic (version/flag envelope) nor a CSS Micro or BOOM Micro frame",
+		"not a BOOM payload: first byte 0x%02x is neither the \"BOOM\" magic (version/flag envelope) nor a CSS Micro, BOOM Micro or BOOM Columnar-E frame",
 		first)
 }
 

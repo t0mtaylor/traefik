@@ -2,6 +2,35 @@ package quantum
 
 import "strings"
 
+// urlRestoreBounded is URLRestore with the decompression-amplification bound. Each token
+// (e.g. "§gh-api-user§") expands to its URL prefix ("https://api.github.com/users/"); the
+// resulting length is computed BEFORE each ReplaceAll allocation (occurrences x the per-token
+// delta) and the whole decode is refused the moment it would exceed budget, so a frame packed
+// with the highest-ratio token cannot drive an unbounded allocation one pass at a time.
+func urlRestoreBounded(input []byte, budget uint64) ([]byte, error) {
+	cur := input
+	// Same reverse order as URLRestore: common patterns first, then GitHub patterns.
+	ordered := make([]urlPattern, 0, len(commonPatterns)+len(githubPatterns))
+	for i := len(commonPatterns) - 1; i >= 0; i-- {
+		ordered = append(ordered, commonPatterns[i])
+	}
+	for i := len(githubPatterns) - 1; i >= 0; i-- {
+		ordered = append(ordered, githubPatterns[i])
+	}
+	for _, p := range ordered {
+		delta := len(p.prefix) - len(p.template)
+		if delta > 0 {
+			n := strings.Count(string(cur), p.template)
+			produced := uint64(len(cur)) + uint64(n)*uint64(delta)
+			if produced > budget {
+				return nil, transformAmplificationErr("URL restore", produced, budget)
+			}
+		}
+		cur = []byte(strings.ReplaceAll(string(cur), p.template, p.prefix))
+	}
+	return cur, nil
+}
+
 // urlPattern maps a template token to the URL prefix it replaces.
 type urlPattern struct {
 	template string

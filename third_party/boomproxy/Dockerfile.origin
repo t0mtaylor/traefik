@@ -1,0 +1,17 @@
+# Test origin that can serve WITHOUT Content-Length (-chunked).
+#
+# The whole point is the -chunked mode: a proxied API response is normally chunked,
+# and that is the only shape that reaches the streaming-vs-content-type ordering
+# branch in the server modules. http.FileServer always sets Content-Length, so
+# before this flag existed nothing in the repo could reproduce the bug.
+FROM golang:1.23-alpine AS build
+WORKDIR /src
+COPY integrations/proxies/shared/go.mod integrations/proxies/shared/go.sum* ./
+COPY integrations/proxies/shared/ ./
+# No CGO: this origin only serves bytes, it never encodes, so it needs no libboom.
+RUN CGO_ENABLED=0 go build -o /origin ./cmd/origin
+
+FROM alpine:3.20
+COPY --from=build /origin /usr/local/bin/origin
+EXPOSE 9090
+ENTRYPOINT ["/usr/local/bin/origin"]

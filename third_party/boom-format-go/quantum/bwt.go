@@ -2,6 +2,7 @@ package quantum
 
 import (
 	"encoding/binary"
+	"fmt"
 	"sort"
 )
 
@@ -29,6 +30,14 @@ func BWTDecode(encoded []byte) ([]byte, error) {
 
 	primaryIndex := int32(binary.LittleEndian.Uint32(encoded[0:4]))
 	mtfData := encoded[4:]
+	// bwtMaxBlock (registry `amplification`): the longest BWT block any reference encoder emits.
+	// A longer block is refused HERE, before the O(n) MTF and LF tables are built.
+	if len(mtfData) > zstdBwtMaxBlock {
+		return nil, wrapErr(ErrInvalidData, fmt.Sprintf("BWT block %d B exceeds bwtMaxBlock %d B (the largest any encoder emits) - refusing before building its tables (amplification bound)", len(mtfData), zstdBwtMaxBlock))
+	}
+	if primaryIndex < 0 || int(primaryIndex) >= max(1, len(mtfData)) {
+		return nil, wrapErr(ErrInvalidData, "BWT primary_index outside the block")
+	}
 	bwtData := mtfDecode(mtfData)
 	return bwtInverseTransform(bwtData, primaryIndex), nil
 }

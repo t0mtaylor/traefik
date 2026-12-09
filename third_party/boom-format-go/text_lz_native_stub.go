@@ -84,3 +84,10 @@ func CSSMicroDecodeNative(data []byte) ([]byte, error) {
 	}
 	return nil, &NativeRequiredError{Format: format}
 }
+
+// JSONLZTurboDecodeNative cannot decode JSON LZ Turbo (flag 0x16) without
+// libboom_lz: there is no pure-Go Turbo decoder. Returning *NativeRequiredError
+// naming the format keeps "cannot decode here" from ever reading as "decoded".
+func JSONLZTurboDecodeNative(data []byte) ([]byte, error) {
+	return nil, &NativeRequiredError{Format: FormatJSONLZTurbo}
+}

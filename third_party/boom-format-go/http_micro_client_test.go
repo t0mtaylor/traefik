@@ -305,13 +305,13 @@ func TestMicroClientUnframedBinaryBodyIsNotMangled(t *testing.T) {
 
 func TestMicroClientFutureVersionIsNeverDecodedAsV1(t *testing.T) {
 	future := microClientRepoFile(t, filepath.Join("pact", "conformance", "fixtures", "micro_future_version.boom"))
-	if future[0] != 0xB2 {
-		t.Fatalf("fixture first byte is 0x%02x, expected 0xB2", future[0])
+	if future[0] != 0xB3 {
+		t.Fatalf("fixture first byte is 0x%02x, expected 0xB3 (0xB2 is now real v2)", future[0])
 	}
 
-	// Matching on (b0 & 0xF0) == 0xB0 would sniff this as v1. It must not.
+	// Matching on (b0 & 0xF0) == 0xB0 would sniff this as v1/v2. It must not.
 	if got := SniffFormat(future); got == FormatMicro {
-		t.Fatal("0xB2 sniffed as a v1 BOOM Micro frame")
+		t.Fatal("0xB3 sniffed as a BOOM Micro frame")
 	}
 
 	// Under Content-Encoding: boom it is REFUSED - same error class as any
@@ -320,7 +320,7 @@ func TestMicroClientFutureVersionIsNeverDecodedAsV1(t *testing.T) {
 	if !errors.Is(err, ErrEncodingMismatch) {
 		t.Fatalf("err = %v, want ErrEncodingMismatch", err)
 	}
-	if !strings.Contains(err.Error(), "BOOM Micro v2") {
+	if !strings.Contains(err.Error(), "BOOM Micro v3") {
 		t.Fatalf("the error must name the header this build cannot read, got: %v", err)
 	}
 

@@ -124,14 +124,17 @@ func TestEncodeKeyOrderIsDocumentOrder(t *testing.T) {
 	if got, want := obj.Value("middle").(*Object).Keys(), []string{"z", "a"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("nested order = %v, want %v", got, want)
 	}
-	// The array is a uniform-object array, so it goes through the table path:
-	// the column order comes from row 0, matching the JS reference
-	// (Object.keys(rows[0])). Row 1 declares its keys the other way round and
-	// must come back in the column order.
+	// Row 1 declares its keys the other way round from row 0. Until 2026-11-16 this
+	// test asserted the BUG: the array was table-encoded with row 0's column order
+	// and row 1 came back as [b a], "matching the JS reference". That reordering is
+	// a silent round-trip change (49 real npm api-json files failed the bench's
+	// value check on it) and the JS reference was fixed the same day, so rows that
+	// share a key SET but not an ORDER are no longer tabled and each keeps its own
+	// document order - which is what this test's name always claimed.
 	rows := obj.Value("list").([]interface{})
-	for i, row := range rows {
-		if got, want := row.(*Object).Keys(), []string{"b", "a"}; !reflect.DeepEqual(got, want) {
-			t.Fatalf("row %d order = %v, want row-0 column order %v", i, got, want)
+	for i, want := range [][]string{{"b", "a"}, {"a", "b"}} {
+		if got := rows[i].(*Object).Keys(); !reflect.DeepEqual(got, want) {
+			t.Fatalf("row %d order = %v, want its own document order %v", i, got, want)
 		}
 	}
 }

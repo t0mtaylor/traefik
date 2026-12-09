@@ -1,0 +1,57 @@
+dict 1 ../../plugins/native/build/web-ppmd-dicts/css-2m.bin 32 256 1
+dict 2 ../../plugins/native/build/web-ppmd-dicts/web-2m.bin 16 256 1
+dict 3 ../../plugins/native/build/web-ppmd-dicts/web-4m.bin 16 256 2
+dict 4 ../../plugins/native/build/web-ppmd-dicts/web-2m.bin 32 256 6
+cmdict 5 ../../plugins/native/build/web-ppmd-dicts/rscsvg-2m.bin 19 2
+cmdict 6 ../../plugins/native/build/web-ppmd-dicts/web-2m.bin 19 2
+cmdict 7 ../../plugins/native/build/web-ppmd-dicts/css-2m.bin 19 1
+cmdict 8 ../../plugins/native/build/web-ppmd-dicts/htmlmix-2m.bin 19 4
+dict 9 ../../plugins/native/build/web-ppmd-dicts/feed-rss.bin 32 32 8
+dict 10 ../../plugins/native/build/web-ppmd-dicts/feed-atom.bin 32 64 8
+dict 11 ../../plugins/native/build/web-ppmd-dicts/feed-rss.bin 12 8 8
+dict 12 ../../plugins/native/build/web-ppmd-dicts/feed-rss.bin 4 2 8
+dict 13 ../../plugins/native/build/web-ppmd-dicts/feed-atom.bin 12 8 8
+dict 14 ../../plugins/native/build/web-ppmd-dicts/feed-atom.bin 4 2 8
+pos ../../pact/primed-ppmd-text-vectors/ppt_css_primed.boom ../../integrations/servers/nginx/benchmark/real-world-content/css_106_bestbuy_com.css
+pos ../../pact/primed-ppmd-text-vectors/ppt_js_cold.boom ../../integrations/servers/nginx/benchmark/real-world-content/js_1527_nodejs_org.js
+pos ../../pact/primed-ppmd-text-vectors/ppt_js_primed4m.boom ../../integrations/servers/nginx/benchmark/real-world-content/js_475_wayfair_com.js
+pos ../../pact/primed-ppmd-text-vectors/ppt_css_tokpack.boom ../../integrations/servers/nginx/benchmark/real-world-content/css_57_forbes_com.css
+pos ../../pact/primed-ppmd-text-vectors/ppt_html_lrd.boom ../../integrations/servers/nginx/benchmark/real-world-content/html_36_soundcloud_com.html
+pos ../../pact/primed-ppmd-text-vectors/ppt_html_all.boom ../../integrations/servers/nginx/benchmark/real-world-content/html_77_cdnjs_com.html
+pos ../../pact/primed-ppmd-text-vectors/ppt_js_cm.boom ../../integrations/servers/nginx/benchmark/real-world-content/js_9_facebook_com.js
+pos ../../pact/primed-ppmd-text-vectors/ppt_js_cm_primed.boom ../../integrations/servers/nginx/benchmark/real-world-content/js_1527_nodejs_org.js
+pos ../../pact/primed-ppmd-text-vectors/ppt_html_cm_mixed.boom ../../integrations/servers/nginx/benchmark/real-world-content/html_23_w3_org.html
+pos ../../pact/primed-ppmd-text-vectors/ppt_compact_cm.boom ../../integrations/servers/nginx/benchmark/real-world-content/js_1487_nodejs_org.js
+pos ../../pact/primed-ppmd-text-vectors/ppt_compact_cm_primed.boom ../../integrations/servers/nginx/benchmark/real-world-content/js_1527_nodejs_org.js
+pos ../../pact/primed-ppmd-text-vectors/ppt_compact_ppmd_primed.boom ../../integrations/servers/nginx/benchmark/real-world-content/css_106_bestbuy_com.css
+pos ../../pact/primed-ppmd-text-vectors/ppt_json_as_html.boom ../../pact/fixtures/test-data.json
+sha ../../pact/primed-ppmd-text-vectors/ppt_lrd_max_amplification.boom a8cbaaeda8834d7afa2cecb9989d0f0bcd9cb83d0415da10af8b22929e9085cd 31744
+neg ../../pact/primed-ppmd-text-vectors/ppt_bomb_budget_plus1.boom -3
+neg ../../pact/primed-ppmd-text-vectors/ppt_bomb_declared_2p40.boom -3
+neg ../../pact/primed-ppmd-text-vectors/ppt_bomb_cold_arena.boom -3
+neg ../../pact/primed-ppmd-text-vectors/ppt_bomb_cold_arena_frame.boom -3
+neg ../../pact/primed-ppmd-text-vectors/ppt_primed_restore_bomb.boom -3
+neg ../../pact/primed-ppmd-text-vectors/ppt_lrd_overrun.boom -1
+neg ../../pact/primed-ppmd-text-vectors/ppt_lrd_before_start.boom -1
+neg ../../pact/primed-ppmd-text-vectors/ppt_tok_overrun.boom -1
+neg ../../pact/primed-ppmd-text-vectors/ppt_split_overrun.boom -1
+neg ../../pact/primed-ppmd-text-vectors/ppt_reserved_bit.boom -2
+neg ../../pact/primed-ppmd-text-vectors/ppt_split_count_bomb.boom -1
+neg ../../pact/primed-ppmd-text-vectors/ppt_zero_length.boom -1
+neg ../../pact/primed-ppmd-text-vectors/ppt_cm_hashbits_bomb.boom -3
+neg ../../pact/primed-ppmd-text-vectors/ppt_cm_hashbits_low.boom -1
+neg ../../pact/primed-ppmd-text-vectors/ppt_cm_work_bomb.boom -3
+neg ../../pact/primed-ppmd-text-vectors/ppt_cm_reserved_coder.boom -2
+neg ../../pact/primed-ppmd-text-vectors/ppt_cm_primed_unknown.boom -4
+neg ../../pact/primed-ppmd-text-vectors/ppt_cm_primed_ppmd_id.boom -4
+neg ../../pact/primed-ppmd-text-vectors/ppt_cm_primed_zero.boom -1
+neg ../../pact/primed-ppmd-text-vectors/ppt_layout_future.boom -2
+neg ../../pact/primed-ppmd-text-vectors/ppt_compact_cold_ppmd.boom -1
+neg ../../pact/primed-ppmd-text-vectors/ppt_compact_reserved_coder.boom -2
+neg ../../pact/primed-ppmd-text-vectors/ppt_compact_cm_with_id.boom -1
+neg ../../pact/primed-ppmd-text-vectors/ppt_compact_unknown_dict.boom -4
+neg ../../pact/primed-ppmd-text-vectors/ppt_compact_work_bomb.boom -3
+neg ../../pact/primed-ppmd-text-vectors/ppt_unknown_dict.boom -4
+neg ../../pact/primed-ppmd-text-vectors/ppt_crc_flip.boom -1
+neg ../../pact/primed-ppmd-text-vectors/ppt_truncated.boom -1
+neg ../../pact/primed-ppmd-text-vectors/ppt_trailing.boom -1

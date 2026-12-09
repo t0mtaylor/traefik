@@ -1,1 +1,69 @@
+test_ffi
+test_json_lz_turbo
+test_json_struct_ppmd
+
+# boom-quantum-encode CLI — built from boom_quantum_encode_cli.c in each SDK image's
+# native-builder (and by `make all` locally); the source is committed, the binary is not.
+boom-quantum-encode
+
+# dict-primed PPMd reference CLI (built from the shared engine; not shipped)
+ppmd7-dict/ppmd7dict_cli
+ppmd7-dict/*.o
+
+# PPMd engine objects (compiled into libboom_lz by `make`; source is committed)
+ppmd7/*.o
+boom-turbo-encode
+boom-css-micro-encode
+
+# test harness binaries (built by make test-*; sources are committed)
+test_primed_ppmd_text
+test_ppt_restore_mutation
+test_json_tokref
+test_quantum_vectors
+test_bc7
+test_ppmd
+test_bo_packed_uint8
+test_bo_hostile_asan
+test_bo_hostile_ffi
+boom-jsp-encode
+boom-ppt-encode
+boom-ppmd-dict-encode
+boom-ppmd-text-encode
+test_bo_hostile_asan.dSYM/
+test_ppt_cmhx
+test_ppt_cmhx_mut
+test_ppt_budget
+test_ppt_budget_mut
+test_ppt_budget_vmut
+test_ppt_budget_gmut
+test_columnar_entropy_asan
+test_columnar_entropy_ffi
+test_columnar_entropy_asan.dSYM/
+test_ppt_budget_lmut
+test_ppt_budget_cmut
+test_ppt_budget_wmut
+test_ppt_budget_vfail
+test_ppt_budget_emut
+test_ppt_budget_umut
+test_ppt_budget_throw
+test_ppt_budget_rmut
+test_ppt_budget_smut
+test_ppt_budget_jmut
+test_ppt_budget_kmut
+test_ppt_budget_srmut
+test_ppt_budget_m16
+test_ppt_budget_m17
+test_ppt_budget_m18
+test_ppt_budget_m19
+test_ppt_budget_m20
+test_ppt_budget_m21
+test_ppt_budget_m22
+test_ppt_budget_m23
+test_ppt_budget_m24
+test_ppt_budget_m25
+test_ppt_budget_m27
+
+# Built shared library/objects — ALWAYS built from vendored source (hermetic), NEVER committed (drift 2026-12-09)
 *.so
+*.a
+*.dylib

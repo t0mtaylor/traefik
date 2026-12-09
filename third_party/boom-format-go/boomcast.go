@@ -5,12 +5,16 @@
 package boom
 
 import (
+	"bytes"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"io"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // BOOMCast version
@@ -129,13 +133,23 @@ type BOOMCastTierPrice struct {
 	Period   string  `json:"period"` // "month", "year", "one-time"
 }
 
-// BOOMCastTier represents a subscriber tier
+// BOOMCastTier represents a subscriber tier.
+//
+// Price is interface{} rather than *BOOMCastTierPrice because real BOOMCast feeds use
+// two shapes interchangeably: a structured object {amount,currency,period} AND a bare
+// numeric amount with sibling "currency"/"period" fields (see
+// pact/fixtures/boomcast/extended-features.json). The JS reference (src/boomcast.ts)
+// treats tiers as opaque pass-through, so Go must accept either shape and round-trip it
+// verbatim instead of forcing a struct and failing with
+// "cannot unmarshal number into ... BOOMCastTierPrice".
 type BOOMCastTier struct {
-	ID          string             `json:"id"`
-	Name        string             `json:"name"`
-	Level       int                `json:"level"`
-	Description string             `json:"description,omitempty"`
-	Price       *BOOMCastTierPrice `json:"price,omitempty"`
+	ID          string      `json:"id"`
+	Name        string      `json:"name,omitempty"`
+	Level       int         `json:"level,omitempty"`
+	Description string      `json:"description,omitempty"`
+	Price       interface{} `json:"price,omitempty"`
+	Currency    string      `json:"currency,omitempty"`
+	Period      string      `json:"period,omitempty"`
 }
 
 // BOOMCastRelated represents related content
@@ -649,8 +663,11 @@ type rssItem struct {
 	Duration    string       `xml:"http://www.itunes.com/dtds/podcast-1.0.dtd duration"`
 	Explicit    string       `xml:"http://www.itunes.com/dtds/podcast-1.0.dtd explicit"`
 	EpisodeType string       `xml:"http://www.itunes.com/dtds/podcast-1.0.dtd episodeType"`
-	Season      int          `xml:"http://www.itunes.com/dtds/podcast-1.0.dtd season"`
-	Episode     int          `xml:"http://www.itunes.com/dtds/podcast-1.0.dtd episode"`
+	// Season/Episode/Length are read as TEXT and parsed leniently: with an int
+	// field, ONE malformed value fails xml.Unmarshal for the WHOLE feed. A real
+	// feed (feed.theskepticsguide.org) carries a URL in enclosure length=.
+	Season      string       `xml:"http://www.itunes.com/dtds/podcast-1.0.dtd season"`
+	Episode     string       `xml:"http://www.itunes.com/dtds/podcast-1.0.dtd episode"`
 	ItunesImage rssImage     `xml:"http://www.itunes.com/dtds/podcast-1.0.dtd image"`
 	Enclosure   rssEnclosure `xml:"enclosure"`
 }
@@ -658,12 +675,22 @@ type rssItem struct {
 type rssEnclosure struct {
 	URL    string `xml:"url,attr"`
 	Type   string `xml:"type,attr"`
-	Length int64  `xml:"length,attr"`
+	Length string `xml:"length,attr"`
 }
 
 type rssFeed struct {
 	XMLName xml.Name   `xml:"rss"`
 	Channel rssChannel `xml:"channel"`
+}
+
+// lenientInt parses a feed integer; empty or non-integer text yields 0, which
+// every caller already treats as "absent" (omitempty / > 0 checks).
+func lenientInt(s string) int64 {
+	n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return n
 }
 
 // parseDuration parses iTunes duration format (HH:MM:SS, MM:SS, or seconds)
@@ -698,9 +725,87 @@ func parseDuration(s string) int {
 }
 
 // FromRSS parses RSS/XML to BOOMCast format
-func FromRSS(xmlContent string) (*BOOMCastDocument, error) {
+// bareAmpersand matches an '&' that does NOT start a character or entity reference.
+// Real feeds ship them unescaped (e.g. "A&R" in podcasts.townsquaredigital.com's
+// xxl_debates feed); a strict XML parser rejects the whole feed. Go has no lookahead,
+// so the match captures the reference (if any) and replaceBareAmpersands keeps it.
+var bareAmpersand = regexp.MustCompile(`&(#[0-9]+;|#[xX][0-9a-fA-F]+;|[A-Za-z_][A-Za-z0-9._-]*;)?`)
+
+// replaceBareAmpersands escapes every '&' that is not already a reference.
+func replaceBareAmpersands(s string) string {
+	return bareAmpersand.ReplaceAllStringFunc(s, func(m string) string {
+		if m == "&" {
+			return "&amp;"
+		}
+		return m
+	})
+}
+
+// rssCharsetReader lets encoding/xml read feeds that DECLARE a single-byte charset.
+// encoding/xml only knows UTF-8 and refuses e.g. `encoding="iso-8859-1"` outright
+// (real www.simpletoremember.com judaism feed). Input that is already valid UTF-8 is
+// passed through unchanged - the declaration is stale, which is how the JS and Python
+// readers treat it - otherwise ISO-8859-1 bytes are transcoded (Windows-1252's
+// 0x80-0x9F block is mapped too, as browsers do for a latin-1 label).
+func rssCharsetReader(label string, input io.Reader) (io.Reader, error) {
+	switch strings.ToLower(strings.TrimSpace(label)) {
+	case "iso-8859-1", "iso8859-1", "latin1", "latin-1", "l1", "us-ascii", "ascii", "windows-1252", "cp1252":
+	default:
+		return nil, fmt.Errorf("unsupported XML charset %q", label)
+	}
+	raw, err := io.ReadAll(input)
+	if err != nil {
+		return nil, err
+	}
+	if utf8.Valid(raw) {
+		return bytes.NewReader(raw), nil
+	}
+	var b strings.Builder
+	b.Grow(len(raw) * 2)
+	for _, c := range raw {
+		if c >= 0x80 && c <= 0x9F {
+			if r := cp1252High[c-0x80]; r != 0 {
+				b.WriteRune(r)
+				continue
+			}
+		}
+		b.WriteRune(rune(c))
+	}
+	return strings.NewReader(b.String()), nil
+}
+
+// Windows-1252 0x80-0x9F (0 = undefined, kept as the C1 control code point).
+var cp1252High = [32]rune{
+	0x20AC, 0, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017D, 0,
+	0, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0, 0x017E, 0x0178,
+}
+
+func decodeRSS(xmlContent string) (rssFeed, error) {
 	var feed rssFeed
-	if err := xml.Unmarshal([]byte(xmlContent), &feed); err != nil {
+	d := xml.NewDecoder(strings.NewReader(xmlContent))
+	d.CharsetReader = rssCharsetReader
+	err := d.Decode(&feed)
+	return feed, err
+}
+
+// parseRSSFeed parses strictly first; only a feed that FAILS is retried with bare
+// ampersands escaped, so every well-formed feed parses exactly as before.
+func parseRSSFeed(xmlContent string) (rssFeed, error) {
+	feed, err := decodeRSS(xmlContent)
+	if err == nil {
+		return feed, nil
+	}
+	if repaired := replaceBareAmpersands(xmlContent); repaired != xmlContent {
+		if f2, err2 := decodeRSS(repaired); err2 == nil {
+			return f2, nil
+		}
+	}
+	return feed, err
+}
+
+func FromRSS(xmlContent string) (*BOOMCastDocument, error) {
+	feed, err := parseRSSFeed(xmlContent)
+	if err != nil {
 		return nil, fmt.Errorf("failed to parse RSS: %w", err)
 	}
 
@@ -772,11 +877,11 @@ func FromRSS(xmlContent string) (*BOOMCastDocument, error) {
 			Enclosures:  []BOOMCastEnclosure{},
 		}
 
-		if item.Season > 0 {
-			episode.Season = item.Season
+		if n := lenientInt(item.Season); n > 0 {
+			episode.Season = int(n)
 		}
-		if item.Episode > 0 {
-			episode.Episode = item.Episode
+		if n := lenientInt(item.Episode); n > 0 {
+			episode.Episode = int(n)
 		}
 
 		if item.ItunesImage.Href != "" {
@@ -787,7 +892,7 @@ func FromRSS(xmlContent string) (*BOOMCastDocument, error) {
 			enclosure := BOOMCastEnclosure{
 				URL:     item.Enclosure.URL,
 				Type:    item.Enclosure.Type,
-				Length:  item.Enclosure.Length,
+				Length:  lenientInt(item.Enclosure.Length),
 				Default: true,
 			}
 			if enclosure.Type == "" {

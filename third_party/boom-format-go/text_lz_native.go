@@ -187,6 +187,43 @@ func StreamingThreshold() int {
 	return int(C.boom_streaming_threshold())
 }
 
+// maxNativeDecodeBytes is the hard ceiling for any single native decode output.
+// A decoder may legitimately expand its input, but never past this: the regrow
+// target *out_len is derived from attacker-controlled frame fields, so an
+// unbounded grow to the reported size is a decompression-bomb bypass. 64 MiB
+// matches the Python binding (_MAX_DECODE_BYTES) and the zstandard path.
+const maxNativeDecodeBytes = 64 * 1024 * 1024
+
+// nativeDecodeTrustK / nativeDecodeTrustFloor tie the FIRST FFI decode buffer to the INPUT
+// (ffi-outbuf, 2026-12-06): a caller's size hint - for TextDecodeNativeBytes the frame's own
+// declared length - is never allocated past
+// min(maxNativeDecodeBytes, max(nativeDecodeTrustFloor, nativeDecodeTrustK x input)).
+// K = 1024 is libboom_lz's own 0x27 / 0x29 / Text LZ amplification bound; real Text LZ
+// tops out near 22x. pact/ffi-outbuf-vectors/ffi_outbuf_text_declared_huge (811 B
+// declaring 200,000,000 B) used to cost a 64 MiB make() here before the call.
+// A LARGER size is allocated only when the library asks for it on -1 (it decoded the
+// frame, and bounds its own declarations - Text LZ rc -3 from N0), still under
+// maxNativeDecodeBytes: this helper serves every format, some legitimately past 1024x.
+const (
+	nativeDecodeTrustK     = 1024
+	nativeDecodeTrustFloor = 64 * 1024
+)
+
+// nativeDecodeBound is the most any FFI decode of an n-byte input may allocate.
+func nativeDecodeBound(n int) int {
+	b := nativeDecodeTrustFloor
+	if n > maxNativeDecodeBytes/nativeDecodeTrustK {
+		return maxNativeDecodeBytes
+	}
+	if n*nativeDecodeTrustK > b {
+		b = n * nativeDecodeTrustK
+	}
+	if b > maxNativeDecodeBytes {
+		b = maxNativeDecodeBytes
+	}
+	return b
+}
+
 // nativeDecodeFn is the shape shared by every FFI decoder.
 type nativeDecodeFn func(data *C.uchar, dataLen C.int, out *C.char, outCap C.int, outLen *C.int) C.int
 
@@ -200,6 +237,16 @@ func nativeDecode(name string, format Format, data []byte, initialCap int, fn na
 	capacity := initialCap
 	if capacity < 64 {
 		capacity = 64
+	}
+	// Clamp the INITIAL allocation too, not only the regrow: several callers
+	// size the first buffer from a length varint parsed out of the untrusted
+	// frame (origSize), so a frame declaring a huge length would force a giant
+	// allocation here before the FFI is ever called - a decompression bomb. The
+	// native library bounds its real output against the compressed input, so a
+	// legitimate body never needs more than this ceiling; anything that reports
+	// a larger required size on -1 is refused below.
+	if bound := nativeDecodeBound(len(data)); capacity > bound {
+		capacity = bound
 	}
 	for attempt := 0; attempt < 2; attempt++ {
 		out := make([]byte, capacity)
@@ -218,10 +265,22 @@ func nativeDecode(name string, format Format, data []byte, initialCap int, fn na
 			return nil, &UnsupportedFormatError{Format: format, Reason: name + " rejected the input as another format"}
 		case -1:
 			if int(outLen) > capacity {
+				// Grow once to the size the library reports, but never past the
+				// hard decompression-bomb ceiling: out_len is derived from
+				// attacker-controlled frame fields, so an unbounded regrow to a
+				// reported size is an amplification bypass. Matches the Python
+				// _MAX_DECODE_BYTES cap and the zstandard path's 64 MiB limit.
+				if int(outLen) > maxNativeDecodeBytes {
+					return nil, fmt.Errorf("boom: native %s requested %d bytes for a %d-byte input, over the %d-byte decode ceiling (amplification refused)",
+						name, int(outLen), len(data), maxNativeDecodeBytes)
+				}
 				capacity = int(outLen)
 				continue
 			}
 			return nil, fmt.Errorf("boom: native %s failed (corrupt or truncated %s input)", name, format)
+		case -3:
+			return nil, fmt.Errorf("boom: native %s: a declared limit was exceeded (rc=-3) decoding a %d-byte %s input - a bounds refusal, not a corrupt payload",
+				name, len(data), format)
 		default:
 			return nil, fmt.Errorf("boom: native %s returned %d", name, int(rc))
 		}
@@ -339,5 +398,39 @@ func CSSMicroDecodeNative(data []byte) ([]byte, error) {
 	return nativeDecode("boom_css_micro_decode", format, data, initial,
 		func(d *C.uchar, n C.int, o *C.char, c C.int, l *C.int) C.int {
 			return C.boom_css_micro_decode(d, n, o, c, l)
+		})
+}
+
+// JSONLZTurboDecodeNative decodes a JSON LZ Turbo frame (base flag 0x16, wire
+// byte 5 = 0x76 / 0x56 / 0x16 because the encoder ORs mode bits into the top
+// three) back to the ORIGINAL JSON TEXT with libboom_lz's
+// boom_json_lz_turbo_decode.
+//
+// The recovered bytes ARE the document: callers write them VERBATIM and never
+// parse-then-re-marshal, which would reorder object keys and truncate large
+// integers (the WRONG-VALUE this format's conformance row exists to catch).
+//
+// There is no pure-Go Turbo decoder, so the stub build returns a
+// *NativeRequiredError naming the format. The native library decodes the direct,
+// static-table rANS and numeric sub-modes the reference encoder emits; the
+// columnar / string-extraction / transform sub-modes return FFI -1 (surfaced as
+// a decode error), never a silent misread.
+func JSONLZTurboDecodeNative(data []byte) ([]byte, error) {
+	if len(data) < 6 {
+		return nil, ErrBufferTooShort
+	}
+	if !IsValidBoom(data) {
+		return nil, ErrInvalidMagic
+	}
+	// Size the first buffer from the INPUT, never from the frame's declared
+	// original-length varint: that field is attacker-controlled, and trusting it
+	// is the decompression-bomb hole this binding must not open. nativeDecode
+	// regrows once to the size the library reports (capped at maxNativeDecodeBytes)
+	// if the real output is larger, and the native decoder itself bounds that
+	// output against the compressed byte count.
+	initial := len(data)*4 + 64
+	return nativeDecode("boom_json_lz_turbo_decode", FormatJSONLZTurbo, data, initial,
+		func(d *C.uchar, n C.int, o *C.char, c C.int, l *C.int) C.int {
+			return C.boom_json_lz_turbo_decode(d, n, o, c, l)
 		})
 }
