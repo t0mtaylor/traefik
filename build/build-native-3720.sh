@@ -40,6 +40,19 @@ if [ "${DPROCS:-0}" -gt 3 ]; then log "ABORT: ${DPROCS} procs in D (IO stall)"; 
 if [ "${SWAP0:-0}" -gt 6144 ] && [ "${AVAIL_MB:-0}" -lt 4096 ]; then log "ABORT: swap ${SWAP0}MB high + MemAvailable ${AVAIL_MB}MB marginal"; exit 2; fi
 log "preflight OK: baseline-high-but-stable swap acceptable with nice/ionice"
 
+# --- bounded SAFE docker reclaim (boom_build 2026-12-09): / is ~93% (24G free of 320G), docker on the
+#     root fs; reclaim build cache (~4.2G) + dangling <none> layers to open mid-build margin.
+#     CRITICAL HARD RULE (lead): NEVER `docker image prune -a` / `docker system prune -a` — those evict
+#     TAGGED-but-unused images, which include the LIVE ext/int traefik images AND the rollback-pinned
+#     image the one-router canary depends on (86G of tagged-unused here is intentionally NOT touched;
+#     a targeted `docker rmi <old-tag>` cleanup off a preserve-list is a separate hygiene follow-up). ---
+log "--- bounded reclaim (no -a) ---"
+nice -n 15 ionice -c3 docker builder prune -f 2>&1 | tail -2 | tee -a "$RESULT"
+nice -n 15 ionice -c3 docker image prune -f   2>&1 | tail -2 | tee -a "$RESULT"
+FREE_GB=$(df -BG --output=avail /var/lib/docker | awk 'NR==2{gsub(/G/,"");print $1}')
+log "disk after reclaim: ${FREE_GB}G free on docker fs"
+[ "${FREE_GB:-0}" -lt 8 ] && { log "ABORT: ${FREE_GB}G free <8G — not safe to build"; exit 2; }
+
 # --- the committed prebuilt .so must be ABSENT so stage-2's fresh compile from vendored source is
 #     authoritative (belt-and-braces: it is also gitignored + not tracked) ---
 rm -f plugins/native/libboom_lz.so
