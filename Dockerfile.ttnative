@@ -23,11 +23,13 @@ FROM node:26-alpine3.24 AS webui
 ENV WEBUI_DIR=/src/webui VITE_APP_BASE_URL="" VITE_APP_BASE_API_URL="/api"
 WORKDIR $WEBUI_DIR
 RUN npm i -g corepack@0.36.0 --ignore-scripts
-# deps first for layer caching; --all (NOT --production) so vite/tsc dev deps are present for the build
-COPY webui/package.json webui/yarn.lock webui/.yarnrc.yml ./
-RUN yarn workspaces focus --all
+# Full webui source FIRST, so .yarn state + every workspace manifest is consistent with the install;
+# then a CLEAN `focus --all` (NOT --production, so vite/tsc devDeps install), then `yarn build` (vite
+# build -> ./static). The earlier split (focus on manifests-only, then COPY source) left vite
+# unresolved at `yarn build` (exit 127: command not found: vite). rm -rf node_modules guards against a
+# stale copy arriving via the build context.
 COPY webui/ ./
-RUN yarn build
+RUN rm -rf node_modules && yarn workspaces focus --all && yarn build
 
 # ---------- Stage 2: native — compile the self-contained libboom_lz.so from source ----------
 FROM alpine:3.23 AS native
