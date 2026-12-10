@@ -44,6 +44,7 @@ import (
 	"github.com/traefik/traefik/v3/pkg/middlewares/stripprefix"
 	"github.com/traefik/traefik/v3/pkg/middlewares/stripprefixregex"
 	"github.com/traefik/traefik/v3/pkg/middlewares/ttdfblock"
+	"github.com/traefik/traefik/v3/pkg/middlewares/nightowl"
 	"github.com/traefik/traefik/v3/pkg/middlewares/wafqueue"
 	"github.com/traefik/traefik/v3/pkg/server/provider"
 	"github.com/traefik/traefik/v3/pkg/server/recursion"
@@ -246,6 +247,16 @@ func (b *Builder) buildConstructor(ctx context.Context, middlewareName string) (
 		}
 		middleware = func(next http.Handler) (http.Handler, error) {
 			return wafqueue.New(ctx, next, *config.WafQueue, middlewareName)
+		}
+	}
+
+	// NightOwl (native WAF, fork-only; copied from WafQueue). Defaults to shadow/observe-only; fails open.
+	if config.NightOwl != nil {
+		if middleware != nil {
+			return nil, badConf
+		}
+		middleware = func(next http.Handler) (http.Handler, error) {
+			return nightowl.New(ctx, next, *config.NightOwl, middlewareName)
 		}
 	}
 	// BoomHTTP (BOOM response compression, fork-only). Compresses only for Accept-Encoding: boom

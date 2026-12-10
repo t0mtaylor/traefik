@@ -30,6 +30,7 @@ import { useAibotsEnabled } from 'hooks/use-aibots'
 import { useBoomEnabled } from 'hooks/use-boom'
 import useTotals from 'hooks/use-overview-totals'
 import { useTtdfEnabled } from 'hooks/use-ttdf'
+import { useNightowlEnabled } from 'hooks/use-nightowl'
 import { useWafEnabled } from 'hooks/use-waf'
 import ApimDemoNavMenu from 'pages/hub-demo/HubDemoNav'
 import { Route, ROUTES } from 'routes'
@@ -152,6 +153,7 @@ export const SideNav = ({
   const boomEnabled = useBoomEnabled()
   const aibotsEnabled = useAibotsEnabled()
   const ttdfEnabled = useTtdfEnabled()
+  const nightowlEnabled = useNightowlEnabled()
 
   // Item-level nav gate: a route item is hidden until its backing feature is enabled on THIS
   // traefik instance (strict: unknown -> hidden), so a tab never flashes on an instance that has
@@ -162,12 +164,13 @@ export const SideNav = ({
       if (route.path === '/boom') return boomEnabled
       if (route.path === '/aibots') return aibotsEnabled
       if (route.path === '/ttdf') return ttdfEnabled
+      if (route.path === '/nightowl') return nightowlEnabled
       return true
     }
     return ROUTES.map((section) => ({ ...section, items: section.items.filter(isItemEnabled) })).filter(
       (section) => section.items.length > 0,
     )
-  }, [wafEnabled, boomEnabled, aibotsEnabled, ttdfEnabled])
+  }, [wafEnabled, boomEnabled, aibotsEnabled, ttdfEnabled, nightowlEnabled])
 
   const totalValueByPath = useMemo<{ [key: string]: number }>(
     () => ({

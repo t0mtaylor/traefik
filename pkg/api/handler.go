@@ -159,6 +159,8 @@ func (h *Handler) createRouter() *mux.Router {
 	apiRouter.Methods(http.MethodGet).Path("/api/aibots").HandlerFunc(h.getAIBots)
 	// TTDF blocker read-only dashboard endpoint (fork-only). Inherits the API router auth + host.
 	apiRouter.Methods(http.MethodGet).Path("/api/ttdf").HandlerFunc(h.getTTDF)
+	// NightOwl native middleware read-only dashboard endpoint (fork-only). Inherits the API router auth + host.
+	apiRouter.Methods(http.MethodGet).Path("/api/nightowl").HandlerFunc(h.getNightOwl)
 
 	// Identify which container/node/version answers /api/version (dashboard provenance).
 	version.ServedBy = instanceinfo.Get()

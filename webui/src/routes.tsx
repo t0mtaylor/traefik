@@ -11,6 +11,8 @@ import {
   LiaBanSolid,
 } from 'react-icons/lia'
 
+import NightOwlLogo from 'components/icons/NightOwlLogo'
+
 export type Route = {
   path: string
   label: string
@@ -124,6 +126,11 @@ export const ROUTES: RouteSections[] = [
         path: '/ttdf',
         label: 'TTDF',
         icon: <LiaBanSolid color="currentColor" size={20} />,
+      },
+      {
+        path: '/nightowl',
+        label: 'NightOwl',
+        icon: <NightOwlLogo size={20} />,
       },
     ],
   },

@@ -1174,6 +1174,11 @@ func (in *Middleware) DeepCopyInto(out *Middleware) {
 		*out = new(WafQueue)
 		(*in).DeepCopyInto(*out)
 	}
+	if in.NightOwl != nil {
+		in, out := &in.NightOwl, &out.NightOwl
+		*out = new(NightOwl)
+		(*in).DeepCopyInto(*out)
+	}
 	if in.BoomHTTP != nil {
 		in, out := &in.BoomHTTP, &out.BoomHTTP
 		*out = new(BoomHTTP)

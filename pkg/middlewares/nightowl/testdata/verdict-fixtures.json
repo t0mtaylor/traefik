@@ -1,0 +1,59 @@
+{
+  "_about": "NightOwl cross-port PARITY verdict fixtures. SINGLE source of truth consumed by every derivative test suite (njs oracle, Traefik Go plugin, C nginx module, and referenced by the MCP suite). The njs guard decision() at /etc/nginx/njs/nightowl.js (v1.7.0) / /root/nite-guard-build is the PARITY ORACLE: the njs harness runs these cases through the REAL decision() and asserts the recorded `tier`. Each case carries the canonical tier plus the list of ports expected to agree. Cases tagged ports:[\"njs\"] are njs-only PRO tiers not yet implemented by the native ports (see DIVERGENCES in /root/docs/nightowl-tests-2026-12-09.md).",
+  "_version": "1.0.0",
+  "_generated": "2026-12-09",
+  "_tiers": {
+    "EXEMPT": "pass without a gate (pathAllow / whitelist / off / non-GET). njs: pass_exempt",
+    "PASS_COOKIE": "valid signed __nightowl cookie -> pass. njs: pass_cookie",
+    "CHECK": "suspected (no valid cookie) -> 503 JS challenge. njs: flag / would_flag",
+    "QUEUE": "temporary throttle (bad UA / block IP) -> 429 waiting room. njs: queue / would_queue",
+    "BLOCK": "permanent hard block (ban UA / ban IP) -> 403. njs: block / would_block",
+    "WAIT": "PRO virtual-queue waiting room (200). njs: wait. [njs-only]",
+    "TARPIT": "PRO AI-bot tarpit maze (437). njs: tarpit. [njs-only]",
+    "CAPTCHA": "PRO Hoo-Who PoW route /~no-verify. [njs-only]"
+  },
+  "_serve_model": {
+    "enforce": "client is served the gate page for CHECK/QUEUE/BLOCK/WAIT/TARPIT; EXEMPT/PASS_COOKIE proceed to backend",
+    "shadow": "verdict computed + logged as would_<tier> but client ALWAYS proceeds to backend (no gate served)",
+    "off": "guard disabled; everything proceeds (njs/C only -- Go has no off mode, see DIVERGENCES)"
+  },
+  "config": {
+    "comment": "Portable core-tree config every port loads identically. Native ports (Go/C) build their equivalent from these same lists; njs harness writes them into nightowl.json.",
+    "pathAllowRegex": ["\\.(css|js|png|jpg|webp|svg|ico|woff2?)$", "^/(robots\\.txt|sitemap)", "^/\\.well-known/"],
+    "banUaRegex": ["NightOwlBanTest", "(?:masscan|nikto)"],
+    "banIps": ["192.0.2.128/25"],
+    "queueUaRegex": ["(?:scrapy|python-requests|headlesschrome)", "NightOwlBlockTest"],
+    "queueIps": ["198.51.100.0/24"],
+    "cookieScheme": "__nightowl = base64url(HMAC-SHA256(secret, 'YYYYMMDD|uaHash')) accepting today + yesterday. NOTE: uaHash algorithm DIFFERS per port (njs djb2/base36, Go FNV-1a/base36, C FNV-1a/hex) so a literal cookie is NOT portable -- each harness MINTS its own valid cookie. Fixture cookie field is symbolic: valid|bad|none."
+  },
+  "cases": [
+    { "id": "exempt-css", "desc": "static .css asset -> pathAllow EXEMPT", "mode": "enforce", "req": {"uri": "/assets/app.css", "cookie": "none"}, "tier": "EXEMPT", "ports": ["njs","go","c"] },
+    { "id": "exempt-woff2", "desc": "font asset -> pathAllow EXEMPT", "mode": "enforce", "req": {"uri": "/f/x.woff2", "cookie": "none"}, "tier": "EXEMPT", "ports": ["njs","go","c"] },
+    { "id": "exempt-robots", "desc": "robots.txt -> pathAllow EXEMPT", "mode": "enforce", "req": {"uri": "/robots.txt", "cookie": "none"}, "tier": "EXEMPT", "ports": ["njs","go","c"] },
+    { "id": "exempt-wellknown", "desc": "acme-challenge -> pathAllow EXEMPT", "mode": "enforce", "req": {"uri": "/.well-known/acme-challenge/x", "cookie": "none"}, "tier": "EXEMPT", "ports": ["njs","go","c"] },
+
+    { "id": "block-ua-bantest", "desc": "banUaRegex NightOwlBanTest -> BLOCK", "mode": "enforce", "req": {"uri": "/page/", "ua": "Mozilla/5.0 NightOwlBanTest", "cookie": "none"}, "tier": "BLOCK", "ports": ["njs","go","c"] },
+    { "id": "block-ua-masscan", "desc": "banUaRegex masscan -> BLOCK", "mode": "enforce", "req": {"uri": "/page/", "ua": "masscan/1.3", "cookie": "none"}, "tier": "BLOCK", "ports": ["njs","go","c"] },
+    { "id": "block-ip-banlist", "desc": "banIps 192.0.2.128/25 -> BLOCK", "mode": "enforce", "req": {"uri": "/page/", "ip": "192.0.2.200", "cookie": "none"}, "tier": "BLOCK", "ports": ["njs","go","c"] },
+
+    { "id": "queue-ua-scrapy", "desc": "queueUaRegex scrapy -> QUEUE", "mode": "enforce", "req": {"uri": "/page/", "ua": "scrapy/2.11", "cookie": "none"}, "tier": "QUEUE", "ports": ["njs","go","c"] },
+    { "id": "queue-ua-pyrequests", "desc": "queueUaRegex python-requests -> QUEUE", "mode": "enforce", "req": {"uri": "/page/", "ua": "python-requests/2.31", "cookie": "none"}, "tier": "QUEUE", "ports": ["njs","go","c"] },
+    { "id": "queue-ip-blocklist", "desc": "queueIps 198.51.100.0/24 -> QUEUE (njs+C: temp-IP tier; Go collapses IP->BLOCK, see DIVERGENCES)", "mode": "enforce", "req": {"uri": "/page/", "ip": "198.51.100.50", "cookie": "none"}, "tier": "QUEUE", "ports": ["njs","c"] },
+
+    { "id": "check-no-cookie", "desc": "ordinary no-cookie GET -> CHECK challenge", "mode": "enforce", "req": {"uri": "/whats-on/brighton/concerts/", "cookie": "none"}, "tier": "CHECK", "ports": ["njs","go","c"] },
+    { "id": "check-bad-cookie", "desc": "tampered __nightowl -> CHECK", "mode": "enforce", "req": {"uri": "/whats-on/brighton/concerts/", "cookie": "bad"}, "tier": "CHECK", "ports": ["njs","go","c"] },
+
+    { "id": "pass-valid-cookie", "desc": "valid signed __nightowl -> PASS_COOKIE (each port mints own)", "mode": "enforce", "req": {"uri": "/whats-on/brighton/concerts/", "cookie": "valid"}, "tier": "PASS_COOKIE", "ports": ["njs","go","c"] },
+
+    { "id": "shadow-block-ua", "desc": "shadow + banUaRegex -> would_block, client PASSES", "mode": "shadow", "req": {"uri": "/page/", "ua": "Mozilla/5.0 NightOwlBanTest", "cookie": "none"}, "tier": "BLOCK", "serve": "pass", "observed": "would_block", "ports": ["njs","go","c"] },
+    { "id": "shadow-queue-ua", "desc": "shadow + queueUaRegex -> would_queue, client PASSES", "mode": "shadow", "req": {"uri": "/page/", "ua": "scrapy/2.11", "cookie": "none"}, "tier": "QUEUE", "serve": "pass", "observed": "would_queue", "ports": ["njs","go","c"] },
+    { "id": "shadow-check-nocookie", "desc": "shadow + no cookie -> would_check (would_flag), client PASSES", "mode": "shadow", "req": {"uri": "/page/", "cookie": "none"}, "tier": "CHECK", "serve": "pass", "observed": "would_flag", "ports": ["njs","go","c"] },
+
+    { "id": "exempt-nonget", "desc": "POST -> EXEMPT (njs+C method gate; Go method-gate UNVERIFIED)", "mode": "enforce", "req": {"uri": "/page/", "method": "POST", "cookie": "none"}, "tier": "EXEMPT", "ports": ["njs","c"] },
+    { "id": "off-mode", "desc": "mode off -> EXEMPT (njs+C only; Go has no off mode)", "mode": "off", "req": {"uri": "/page/", "cookie": "none"}, "tier": "EXEMPT", "ports": ["njs","c"] },
+
+    { "id": "njs-exempt-verified-googlebot", "desc": "verified Googlebot: ASN 15169 + Googlebot UA -> EXEMPT [njs-only PRO]. NOTE: v1.7.0 requires ASN+UA; bare-ASN no longer exempts (anti-spoof hardening vs v1.4.0 -- see DIVERGENCES).", "mode": "enforce", "req": {"uri": "/page/", "asn": "15169", "ua": "Googlebot/2.1", "cookie": "none"}, "tier": "EXEMPT", "ports": ["njs"] },
+    { "id": "njs-wait-vq", "desc": "PRO virtual-queue under pressure -> WAIT (200) [njs-only PRO]", "mode": "enforce", "req": {"uri": "/page/", "host": "vq.test", "cookie": "none", "pressure": 3}, "tier": "WAIT", "ports": ["njs"] },
+    { "id": "njs-tarpit", "desc": "PRO AI-bot tarpit maze -> TARPIT (437) [njs-only PRO]", "mode": "enforce", "req": {"uri": "/page/", "cookie": "none", "aiBot": true}, "tier": "TARPIT", "ports": ["njs"] }
+  ]
+}
